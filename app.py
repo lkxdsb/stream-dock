@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+# Handle process management before imports initialize task stores and queues.
+if __name__ == '__main__':
+    from service_runtime import run_cli
+
+    _entrypoint_exit_code = run_cli()
+    if _entrypoint_exit_code is not None:
+        raise SystemExit(_entrypoint_exit_code)
+
 import os
 import re
 import asyncio

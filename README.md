@@ -245,27 +245,38 @@ python -m playwright install --with-deps chromium
 
 ### 启动
 
-macOS / Linux：
+在项目目录中使用已安装依赖的 Python 环境运行以下命令，适用于 macOS、Linux 和 Windows。
 
 ```bash
-python -m uvicorn app:app --host 127.0.0.1 --port 8002
+python app.py
 ```
 
-Windows PowerShell：
+`python app.py` 默认在后台运行服务，就绪后输出访问地址和日志路径并返回。关闭启动终端后服务继续运行，重复执行会复用已运行的实例。
+
+以下命令分别用于查看状态和停止后台服务。
+
+```bash
+python app.py status
+python app.py stop
+```
+
+日志默认写入 `~/.streamdock/run/<项目标识>-<端口>/server.log`，启动时会显示实际路径。可通过 `STREAMDOCK_RUNTIME_DIR` 指定状态和日志目录，通过 `STREAMDOCK_PORT` 指定端口，管理服务时使用相同的配置。后台服务运行至手动停止、进程退出或系统关机。
+
+需要前台调试时运行以下命令。日志直接显示在终端中，按 `Ctrl+C` 停止服务。
 
 ```powershell
-python -m uvicorn app:app --host 127.0.0.1 --port 8002
+python app.py --foreground
 ```
 
 如果没有激活 Windows 虚拟环境：
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 8002
+.\.venv\Scripts\python.exe app.py
 ```
 
-打开 <http://127.0.0.1:8002>。终端需要在使用期间保持运行，按 `Ctrl+C` 停止服务。
+启动成功后，在运行服务的电脑上打开 <http://127.0.0.1:8002>。
 
-macOS 用户如果使用名为 `jj` 的 Conda 环境，也可以双击 `start_streamdock.command`。该脚本是 macOS 专用启动器，不适用于 Windows 或普通 Linux 桌面。
+macOS 用户也可双击已有的 `start_streamdock.command` 或构建出的 `StreamDock.app`。它们调用同一个 `app.py` 入口并自动打开浏览器，优先使用 `STREAMDOCK_PYTHON` 指定的解释器，其次使用项目 `.venv/bin/python`，最后尝试 Conda 的 `jj` 环境。
 
 ### 验证安装
 
@@ -381,7 +392,9 @@ Windows 用户可以通过 WSL 使用该脚本，或自行安装 MinerU 后通�
 
 | 环境变量 | 用途 |
 | --- | --- |
-| `STREAMDOCK_PORT` | `start_streamdock.command` 使用的监听端口，默认 `8002` |
+| `STREAMDOCK_PORT` | `python app.py` 使用的监听端口，默认 `8002` |
+| `STREAMDOCK_PYTHON` | macOS 双击启动脚本使用的 Python 解释器路径 |
+| `STREAMDOCK_RUNTIME_DIR` | 后台启动器的状态、锁文件和日志目录 |
 | `STREAMDOCK_TASK_STORAGE_PATH` | 自定义任务状态存储路径 |
 | `STREAMDOCK_ARTIFACT_ROOT` | 自定义转换任务工作区与产物清单目录（默认 `~/.streamdock/artifacts`） |
 | `STREAMDOCK_MAX_API_REQUEST_BYTES` | API 请求体声明大小上限，默认 1 GiB；反向代理仍应配置对应限制 |
