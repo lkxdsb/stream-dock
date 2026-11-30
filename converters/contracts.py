@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_CONTRACT = ROOT / 'scripts' / 'conversion_release_contract.json'
+if not RELEASE_CONTRACT.is_file():
+    RELEASE_CONTRACT = Path(__file__).parent / 'data' / 'conversion_release_contract.json'
 RELEASE_REPORT = ROOT / 'report_figures' / 'conversion_release_latest.json'
 
 

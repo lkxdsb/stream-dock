@@ -243,6 +243,50 @@ Ubuntu / Debian 如果提示缺少 Chromium 系统依赖：
 python -m playwright install --with-deps chromium
 ```
 
+### 命令行
+
+在已安装依赖的 Python 环境中注册命令。
+
+```bash
+python -m pip install -e .
+```
+
+输入文件路径后，`sd` 会列出该文件可转换的格式，输入编号或格式名即可处理。多个文件会显示共同可用的目标格式。
+
+```bash
+sd ./report.csv
+sd ./a.png ./b.jpg -o ./converted
+```
+
+脚本可通过 `--to` 指定目标，使用 `--json` 获取结构化结果。进度和诊断信息写入标准错误。
+
+```bash
+sd ./report.csv --to xlsx -o ./converted
+sd ./photos --recursive --to webp -o ./webp
+sd ./project --to zip -o ./archives
+sd ./report.csv --to json --json
+```
+
+媒体命令支持作品探测、选流、下载和批量输入。
+
+```bash
+sd media probe "链接或分享文案"
+sd media download "链接" -o ./downloads
+sd media download "链接" --format mp3 -o ./audio
+sd media download "链接" --stream "sid:..." --save-assets
+sd media download --input-file links.txt -o ./downloads
+```
+
+`--cookies-file` 可读取受支持平台的 Cookie 文件。`--save-assets` 保存封面和原生字幕，需要本地语音识别时可设置 `--subtitle-strategy native-asr`。
+
+```bash
+sd formats --from png
+sd doctor
+sd --help
+```
+
+完整命令名 `streamdock` 和 `python -m streamdock` 也可使用。默认输出目录为 `./streamdock-output`。无交互终端或设置 `--json` 时，需要使用 `--to` 明确转换目标，未提供时会返回候选格式及退出码 `2`。批量中任一项失败返回 `1`，全部成功或按设置跳过返回 `0`，Ctrl+C 取消返回 `130`。单项超时可使用 `--timeout` 调整。
+
 ### 启动
 
 在项目目录中使用已安装依赖的 Python 环境运行以下命令，适用于 macOS、Linux 和 Windows。

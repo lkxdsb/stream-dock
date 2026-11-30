@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel>=0.40"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "streamdock"
+version = "0.1.0"
+description = "Local media acquisition and file conversion from the command line"
+readme = "README.md"
+requires-python = ">=3.11"
+dynamic = ["dependencies"]
+
+[project.scripts]
+sd = "streamdock.cli:main"
+streamdock = "streamdock.cli:main"
+
+[tool.setuptools]
+py-modules = ["runtime_checks", "error_catalog", "deployment_security"]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["streamdock*", "converters*", "fetchers*", "media*", "tasks*", "subtitles*", "pdf_engine*", "web_archive*"]
+exclude = ["tests*", "docs*", "scripts*"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}

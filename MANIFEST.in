@@ -1,0 +1,2 @@
+include scripts/conversion_release_contract.json
+include requirements.txt

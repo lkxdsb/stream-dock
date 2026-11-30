@@ -149,7 +149,8 @@ class BackgroundLauncherTests(unittest.TestCase):
         result = self.command()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         state = json.loads((self.runtime / 'state.json').read_text())
-        self.assertEqual(self.command('stop').returncode, 0)
+        stopped = self.command('stop')
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
         try:
             state['pid'] = unrelated.pid

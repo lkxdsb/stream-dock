@@ -428,12 +428,53 @@ def run_pipeline(
             "final_url": fetch_result.final_url,
         }
 
+    return export_resolved_media(
+        fetch_result,
+        export_request=export_request,
+        adapter=selected_adapter,
+        normalized_link=normalized_link,
+        video_quality=video_quality,
+        progress_callback=progress_callback,
+        save_assets=save_assets,
+        subtitle_strategy=subtitle_strategy,
+        defer_generated_subtitles=defer_generated_subtitles,
+    )
+
+
+def export_resolved_media(
+    fetch_result: MediaFetchResult,
+    *,
+    export_request: ExportRequest,
+    adapter: BasePlatformAdapter,
+    normalized_link: str,
+    video_quality: str | None = None,
+    progress_callback: ProgressCallback | None = None,
+    save_assets: bool = False,
+    subtitle_strategy: str | None = None,
+    defer_generated_subtitles: bool = False,
+    on_media_committed: Callable[[dict[str, object]], None] | None = None,
+    temporary_directory: str | None = None,
+) -> dict[str, object]:
+    """Download and export an already resolved resource without fetching it again."""
+    def progress(value: float | None, stage: str) -> None:
+        if progress_callback:
+            progress_callback(value, stage)
+
+    selected_adapter = adapter
     output_dir = ensure_output_dir(export_request.output_path)
     base_name = sanitize_filename(fetch_result.title)
     download_user_agent = getattr(selected_adapter, "download_user_agent", None) or "Mozilla/5.0"
     download_referer = getattr(selected_adapter, "download_referer", normalized_link)
 
     saved_assets: dict[str, object] = {"cover": None, "subtitles": [], "subtitleDetails": []}
+    warnings: list[dict[str, object]] = []
+
+    def asset_warning(exc: Exception, asset_kind: str, stage: str) -> None:
+        from error_catalog import classify_probe_exception
+        info = classify_probe_exception(exc)
+        warnings.append({"code": info["code"], "message": info["message"],
+                         "stage": stage, "assetKind": asset_kind})
+        checkpoint_media()
     if fetch_result.content_type == "images":
         archive_path, image_files, validation = download_image_collection(
             fetch_result,
@@ -445,6 +486,10 @@ def run_pipeline(
         )
         saved_assets["images"] = image_files
         saved_assets["archive"] = str(archive_path)
+        if on_media_committed:
+            on_media_committed({"output_file": str(archive_path), "validation": validation,
+                                "assets": dict(saved_assets), "warnings": warnings,
+                                "subtitle_strategy": None, "subtitle_pending": False})
         progress(100, f"{len(image_files)} 张图片已保存并完成校验")
         return {
             "platform": fetch_result.platform,
@@ -462,6 +507,7 @@ def run_pipeline(
             "selected_video_quality": None,
             "output_file": str(archive_path),
             "image_count": len(image_files),
+            "warnings": warnings,
             "assets": saved_assets,
             "validation": validation,
         }
@@ -476,7 +522,16 @@ def run_pipeline(
     if selected_subtitle_strategy not in {"native", "native-asr", "native-asr-ocr", "ocr"}:
         selected_subtitle_strategy = "native-asr-ocr"
 
-    with tempfile.TemporaryDirectory() as temp_dir:
+    def checkpoint_media() -> None:
+        if on_media_committed:
+            assets = {**saved_assets, "subtitles": list(saved_assets["subtitles"]),
+                      "subtitleDetails": [dict(item) for item in saved_assets["subtitleDetails"]]}
+            on_media_committed({"output_file": str(final_path), "validation": validation,
+                                "assets": assets, "warnings": list(warnings),
+                                "subtitle_strategy": selected_subtitle_strategy,
+                                "subtitle_pending": subtitle_pending})
+
+    with tempfile.TemporaryDirectory(dir=temporary_directory) as temp_dir:
         temp_path = Path(temp_dir)
         source_video: Path | None = None
         source_audio: Path | None = None
@@ -518,6 +573,7 @@ def run_pipeline(
             progress(92, '正在校验输出文件')
             validation = validate_media_output(generated_path, expected_kind=spec.kind)
             commit_partial(generated_path, final_path)
+            checkpoint_media()
             if save_assets:
                 progress(96, '正在保存封面和字幕')
                 if fetch_result.cover_url:
@@ -531,10 +587,13 @@ def run_pipeline(
                             referer=download_referer,
                             fallback_extension="jpg",
                         ))
-                    except Exception:
+                    except Exception as exc:
                         saved_assets["cover"] = None
-                subtitles: list[str] = []
-                subtitle_details: list[dict[str, object]] = []
+                        asset_warning(exc, "cover", "assets.cover")
+                    else:
+                        checkpoint_media()
+                subtitles: list[str] = saved_assets["subtitles"]
+                subtitle_details: list[dict[str, object]] = saved_assets["subtitleDetails"]
                 if selected_subtitle_strategy in {"native", "native-asr", "native-asr-ocr"}:
                     for index, track in enumerate(fetch_result.subtitle_tracks[:8], start=1):
                         try:
@@ -556,8 +615,10 @@ def run_pipeline(
                                 "label": track.label,
                                 "format": saved_format,
                             })
-                        except Exception:
+                        except Exception as exc:
+                            asset_warning(exc, "subtitle", "assets.native_subtitle")
                             continue
+                        checkpoint_media()
                 needs_generated_subtitles = (
                     not subtitles
                     and spec.kind == 'video'
@@ -568,6 +629,11 @@ def run_pipeline(
                     # Queued UI tasks can therefore return the playable file immediately
                     # and let the dedicated subtitle worker perform ASR/OCR afterwards.
                     subtitle_pending = True
+                    checkpoint_media()
+                if not subtitle_pending and not subtitles and spec.kind == 'video' and selected_subtitle_strategy in {"native-asr", "native-asr-ocr"} and not asr_available():
+                    warnings.append({"code": "dependency_unavailable", "message": "语音字幕引擎不可用。",
+                                     "stage": "assets.asr", "assetKind": "subtitle"})
+                    checkpoint_media()
                 if not subtitle_pending and not subtitles and spec.kind == 'video' and selected_subtitle_strategy in {"native-asr", "native-asr-ocr"} and asr_available():
                     try:
                         progress(97, '视频已保存，正在生成语音字幕（可能需要几分钟）')
@@ -583,8 +649,14 @@ def run_pipeline(
                                 "language": os.getenv('STREAMDOCK_SUBTITLE_ASR_LANG', 'zh'),
                                 "label": "语音识别字幕（需校对）",
                             })
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        asset_warning(exc, "subtitle", "assets.asr")
+                    else:
+                        checkpoint_media()
+                if not subtitle_pending and not subtitles and spec.kind == 'video' and selected_subtitle_strategy in {"native-asr-ocr", "ocr"} and not ocr_available():
+                    warnings.append({"code": "dependency_unavailable", "message": "画面字幕识别引擎不可用。",
+                                     "stage": "assets.ocr", "assetKind": "subtitle"})
+                    checkpoint_media()
                 if not subtitle_pending and not subtitles and spec.kind == 'video' and selected_subtitle_strategy in {"native-asr-ocr", "ocr"} and ocr_available():
                     try:
                         progress(98, '语音字幕未生成，正在尝试识别画面字幕')
@@ -599,8 +671,10 @@ def run_pipeline(
                                 "language": os.getenv('STREAMDOCK_SUBTITLE_OCR_LANG', 'chi_sim+eng'),
                                 "label": "画面 OCR 字幕（可能不准确）",
                             })
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        asset_warning(exc, "subtitle", "assets.ocr")
+                    else:
+                        checkpoint_media()
                 if not subtitle_pending and not subtitles and spec.kind == 'video' and selected_subtitle_strategy == "native-asr-ocr":
                     try:
                         text_path = available_output_path(output_dir, f'{base_name}_subtitle_text', 'srt')
@@ -615,10 +689,10 @@ def run_pipeline(
                                 "language": None,
                                 "label": "平台文案兜底（无可识别语音/字幕轨）",
                             })
-                    except Exception:
-                        pass
-                saved_assets["subtitles"] = subtitles
-                saved_assets["subtitleDetails"] = subtitle_details
+                    except Exception as exc:
+                        asset_warning(exc, "subtitle", "assets.metadata_subtitle")
+                    else:
+                        checkpoint_media()
             progress(100, '输出文件已通过校验')
         except Exception:
             cleanup_partial(partial_path)
@@ -641,6 +715,7 @@ def run_pipeline(
         "subtitle_pending": subtitle_pending,
         "selected_video_quality": selection.video_stream.quality_label if selection.video_stream else None,
         "output_file": str(final_path),
+        "warnings": warnings,
         "assets": saved_assets,
         "validation": validation,
     }
