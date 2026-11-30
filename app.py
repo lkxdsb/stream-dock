@@ -12,6 +12,7 @@ import os
 import re
 import asyncio
 import json
+import logging
 import multiprocessing
 import signal
 import shutil
@@ -51,7 +52,7 @@ from fetchers.adapters.bilibili import USER_AGENT as BILIBILI_USER_AGENT, reset_
 from fetchers.models import ImageAsset, MediaFetchResult, MediaStream, SubtitleTrack
 from fetchers.errors import MediaProbeError
 from fetchers.auth_context import PLATFORM_DOMAINS, auth_store, parse_cookie_file, use_auth, scoped_request
-from fetchers.pipeline import available_output_path, generate_metadata_subtitle_file, probe_media
+from fetchers.pipeline import available_output_path, generate_metadata_subtitle_file, media_request_headers, probe_media
 from fetchers.subtitle_asr import asr_available, generate_asr_subtitle_file
 from fetchers.subtitle_ocr import generate_ocr_subtitle_file, ocr_available
 from media.ranker import recommendations
@@ -694,10 +695,7 @@ def serialize_probe_result(result: MediaFetchResult, *, deadline: float | None =
     serialized_video_streams = enrich_serialized_streams(
         [serialize_stream(stream) for stream in result.video_streams],
         preferred_url,
-        headers={
-            'User-Agent': getattr(adapter, 'download_user_agent', None) or 'Mozilla/5.0',
-            'Referer': getattr(adapter, 'download_referer', None) or result.source_url,
-        },
+        headers=media_request_headers(result, adapter),
         deadline=deadline,
     )
     stream_by_url = {str(stream.get('url')): stream for stream in serialized_video_streams if stream.get('url')}
@@ -2589,6 +2587,10 @@ def probe(payload: ProbeRequest):
     except Exception as exc:
         error_info = classify_probe_exception(exc)
         trace_id = uuid4().hex
+        logging.getLogger(__name__).warning(
+            'media_probe_failure trace_id=%s code=%s stage=%s causes=%s',
+            trace_id, error_info['code'], error_info.get('stage'), error_info.get('causes', []),
+        )
         return JSONResponse(
             {
                 'success': False,
@@ -2712,20 +2714,17 @@ def _run_media_diagnostic(run_id: str, links: list[str], full_download: bool,
                        browserRuntime=result.metadata.get('browser_runtime'),
                        strategy=safe_metadata(result.metadata).get('resolve_method') or safe_metadata(result.metadata).get('capture_strategy'))
             adapter = next((a for a in get_registered_adapters() if a.platform_name == result.platform), None)
+            request_headers = media_request_headers(result, adapter)
             with use_auth(profile):
                 if result.preferred_video:
-                    resource = probe_stream_http_info(result.preferred_video.url, headers={
-                        'User-Agent': getattr(adapter, 'download_user_agent', None) or 'Mozilla/5.0',
-                        'Referer': getattr(adapter, 'download_referer', None) or result.source_url,
-                    })
+                    resource = probe_stream_http_info(result.preferred_video.url, headers=request_headers)
                     row['resourceStatus'] = resource.get('resourceStatus', 'unverified')
                     row['sampledSizeBytes'] = resource.get('contentLength')
                     if full_download:
                         from fetchers.diagnostic_download import validate_full_download
                         try:
                             row['downloadValidation'] = validate_full_download(result,
-                                user_agent=getattr(adapter, 'download_user_agent', None) or 'Mozilla/5.0',
-                                referer=getattr(adapter, 'download_referer', None) or result.source_url,
+                                user_agent=request_headers['User-Agent'], referer=request_headers['Referer'],
                                 cancel_event=cancel_event)
                             row['downloadValidated'] = True
                         except Exception as exc:
@@ -2737,8 +2736,7 @@ def _run_media_diagnostic(run_id: str, links: list[str], full_download: bool,
                         from fetchers.diagnostic_download import validate_full_download
                         try:
                             row['downloadValidation'] = validate_full_download(result,
-                                user_agent=getattr(adapter, 'download_user_agent', None) or 'Mozilla/5.0',
-                                referer=getattr(adapter, 'download_referer', None) or result.source_url,
+                                user_agent=request_headers['User-Agent'], referer=request_headers['Referer'],
                                 cancel_event=cancel_event)
                             row['downloadValidated'] = True
                         except Exception as exc:

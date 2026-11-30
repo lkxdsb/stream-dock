@@ -1211,6 +1211,8 @@ class BilibiliAdapterTests(unittest.TestCase):
         }
 
         class FakeResponse:
+            headers = {}
+            status_code = 200
             def __init__(self, *, text=None, json_data=None, url="https://www.bilibili.com/video/BV1xx411c7mD/"):
                 self.text = text or ""
                 self._json_data = json_data
@@ -1262,6 +1264,8 @@ class BilibiliAdapterTests(unittest.TestCase):
         }
 
         class FakeResponse:
+            headers = {}
+            status_code = 200
             def __init__(self, *, text="", json_data=None, url="https://www.bilibili.com/video/BV1durlTest/"):
                 self.text = text
                 self._json_data = json_data
@@ -1310,6 +1314,8 @@ class BilibiliAdapterTests(unittest.TestCase):
         }
 
         class FakeResponse:
+            headers = {}
+            status_code = 200
             def __init__(self, *, text="", json_data=None):
                 self.text = text
                 self._json_data = json_data
@@ -1398,6 +1404,8 @@ class BilibiliAdapterTests(unittest.TestCase):
         }
 
         class FakeResponse:
+            headers = {}
+            status_code = 200
             def __init__(self, *, text=None, json_data=None, url="https://www.bilibili.com/video/BV1cookieTest/"):
                 self.text = text or ""
                 self._json_data = json_data
@@ -1463,6 +1471,8 @@ class BilibiliAdapterTests(unittest.TestCase):
         }
 
         class FakeResponse:
+            headers = {}
+            status_code = 200
             def __init__(self, *, text=None, json_data=None, url="https://www.bilibili.com/video/BV1fallbackTest/"):
                 self.text = text or ""
                 self._json_data = json_data
@@ -1525,6 +1535,8 @@ class BilibiliAdapterTests(unittest.TestCase):
         }
 
         class FakeResponse:
+            headers = {}
+            status_code = 200
             def __init__(self, *, text=None, json_data=None, url="https://www.bilibili.com/video/BV1manualCookie/"):
                 self.text = text or ""
                 self._json_data = json_data

@@ -13,15 +13,18 @@ from fetchers.auth_context import current_auth
 
 from fetchers.adapters.base import BasePlatformAdapter
 from fetchers.adapters.common import ensure_supported_host, get_url_host, host_matches
+from fetchers.errors import MediaProbeError
 from fetchers.models import MediaFetchResult, MediaStream, SubtitleTrack
 
 URL_PATTERN = re.compile(r"https?://[^\s]+")
 INITIAL_STATE_PATTERN = re.compile(r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\});", re.S)
-VIDEO_PATH_PATTERN = re.compile(r"https?://(?:www\.)?bilibili\.com/video/")
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
 )
+CURL_USER_AGENT = "curl/8.7.1"
+REQUEST_STRATEGY_ENV = "STREAMDOCK_BILIBILI_REQUEST_STRATEGY"
+COMPATIBILITY_STATUSES = {403, 412}
 PLAYURL_ENDPOINT = "https://api.bilibili.com/x/player/playurl"
 PLAYER_V2_ENDPOINT = "https://api.bilibili.com/x/player/v2"
 VIEW_ENDPOINT = "https://api.bilibili.com/x/web-interface/view"
@@ -33,24 +36,164 @@ MANUAL_COOKIE_FILE_ENV = "BILIBILI_COOKIE_FILE"
 MANUAL_COOKIE_OVERRIDE = contextvars.ContextVar("bilibili_manual_cookie_override", default=None)
 MANUAL_COOKIE_FILE_OVERRIDE = contextvars.ContextVar("bilibili_manual_cookie_file_override", default=None)
 
+EXPLICIT_DENIAL_MESSAGES = {
+    "authentication_required": "平台要求登录",
+    "verification_required": "平台要求交互验证",
+    "content_entitlement_required": "当前账号无权访问该视频",
+    "rate_limited": "平台请求受限",
+}
 
-def _get_page_with_scoped_cookies(url: str, cookies: dict[str, str] | None, *, max_redirects: int = 5):
+
+def _explicit_denial(text: str, *, api_code=None) -> str | None:
+    text = text.casefold()
+    if api_code == -352 or any(marker in text for marker in (
+        "captcha", "security verification", "verification required", "challenge required",
+        "验证码", "安全验证", "人机验证", "交互验证",
+    )):
+        return "verification_required"
+    if api_code in (-101, -401) or any(marker in text for marker in (
+        "login required", "sign in required", "not logged in", "please log in", "please login",
+        "需要登录", "要求登录", "请先登录", "请登录", "未登录", "登录态已失效",
+    )):
+        return "authentication_required"
+    if api_code in (-102, -104) or any(marker in text for marker in (
+        "permission denied", "insufficient permission", "membership required", "members only",
+        "无权访问", "没有权限", "权限不足", "专属内容", "仅限大会员", "会员专享",
+    )):
+        return "content_entitlement_required"
+    if api_code in (-429, 429) or any(marker in text for marker in (
+        "rate limit", "too many requests", "请求过于频繁", "请求频率", "访问频繁", "请求过频",
+    )):
+        return "rate_limited"
+    return None
+
+
+def _upstream_failure(code: str, stage: str, message: str, *, retry_after: int | None = None) -> MediaProbeError:
+    return MediaProbeError(
+        code, stage, message, platform="bilibili", retry_after=retry_after,
+        retryable=code in {"rate_limited", "network_unavailable", "network_timeout"},
+        action="auth" if code in {"authentication_required", "content_entitlement_required"} else None,
+    )
+
+
+def _require_no_challenge(response, *, stage: str = 'metadata') -> None:
+    if response.status_code not in (401, 429) and response.headers.get('CF-Mitigated', '').lower() == 'challenge':
+        raise _upstream_failure('verification_required', stage, 'Bilibili 平台要求交互验证')
+
+
+def _http_failure(error: Exception, *, stage: str) -> tuple[int | None, MediaProbeError | None]:
+    if not isinstance(error, requests.HTTPError) or error.response is None:
+        return None, error if isinstance(error, MediaProbeError) else None
+    response = error.response
+    status = response.status_code
+    retry_after = None
+    if status == 401:
+        code = "authentication_required"
+    elif status == 429:
+        code = "rate_limited"
+    elif response.headers.get("CF-Mitigated", "").lower() == "challenge":
+        code = "verification_required"
+    else:
+        body = response.text[:8192]
+        payload = None
+        if body.lstrip().startswith("{"):
+            try:
+                payload = json.loads(body)
+            except json.JSONDecodeError:
+                pass
+        if isinstance(payload, dict):
+            code = _explicit_denial(str(payload.get("message") or ""), api_code=payload.get("code"))
+        else:
+            code = _explicit_denial(body)
+        if code is None:
+            if status in COMPATIBILITY_STATUSES:
+                code = "upstream_access_rejected"
+            elif status == 404:
+                code = "content_unavailable"
+            elif status >= 500:
+                code = "network_unavailable"
+            else:
+                code = "parser_failed"
+    if code == "rate_limited":
+        raw_delay = response.headers.get("Retry-After", "")
+        if raw_delay.isascii() and raw_delay.isdigit():
+            retry_after = min(int(raw_delay.lstrip("0")[:6] or "0"), 86400)
+    message = f"Bilibili {stage} received HTTP {status}"
+    if code in EXPLICIT_DENIAL_MESSAGES:
+        message = f"{message} ({EXPLICIT_DENIAL_MESSAGES[code]})"
+    return status, _upstream_failure(code, stage, message, retry_after=retry_after)
+
+
+def _metadata_reason(error: Exception, status: int | None) -> str:
+    if status is not None:
+        return f"HTTP {status}"
+    if isinstance(error, json.JSONDecodeError):
+        return "Invalid Bilibili metadata JSON"
+    if isinstance(error, requests.RequestException) and not isinstance(error, requests.HTTPError):
+        return type(error).__name__
+    # Legacy errors without a response retain their text, with request details removed.
+    reason = re.sub(r"https?://\S+", "[url]", str(error), flags=re.I)
+    return re.sub(r"(?i)\b(?:cookie|authorization)\s*:.*|\b(?:SESSDATA|bili_jct)=[^\s;]+", "[credential]", reason)
+
+
+def _business_failure(payload: object, *, endpoint: str, stage: str) -> RuntimeError:
+    api_code = payload.get("code") if isinstance(payload, dict) else None
+    message = str(payload.get("message") or "") if isinstance(payload, dict) else ""
+    code = _explicit_denial(message, api_code=api_code)
+    if code:
+        return _upstream_failure(code, stage, f"Bilibili {endpoint} failed ({EXPLICIT_DENIAL_MESSAGES[code]})")
+    reason = f"API code {api_code}" if isinstance(api_code, int) else "invalid response"
+    return RuntimeError(f"Bilibili {endpoint} failed ({reason})")
+
+
+def _ensure_bilibili_url(url: str, label: str) -> str:
+    try:
+        return ensure_supported_host(url, ("bilibili.com",), label)
+    except ValueError:
+        raise ValueError(f"Unsupported {label} host") from None
+
+
+def _check_bilibili_redirect(url: str) -> None:
+    path = urlparse(url).path
+    if get_url_host(url) == "passport.bilibili.com" or re.search(r"/(login|signin|passport)(/|$)", path, re.I):
+        raise _upstream_failure("authentication_required", "metadata", "Bilibili 平台要求登录")
+    if re.search(r"/(captcha|verify|verification|challenge)(/|$)", path, re.I):
+        raise _upstream_failure("verification_required", "metadata", "Bilibili 平台要求交互验证")
+
+
+def _alternate_stream_urls(item: dict[str, Any], primary_url: str) -> list[str]:
+    alternate_urls: list[str] = []
+    for key in ("backup_url", "backupUrl"):
+        urls = item.get(key)
+        if not isinstance(urls, list):
+            continue
+        for url in urls:
+            if isinstance(url, str) and get_url_host(url) and url != primary_url and url not in alternate_urls:
+                alternate_urls.append(url)
+                if len(alternate_urls) == 2:
+                    return alternate_urls
+    return alternate_urls
+
+
+def _get_page_with_scoped_cookies(url: str, cookies: dict[str, str] | None, *, user_agent: str, max_redirects: int = 5):
     """Follow only Bilibili redirects before attaching cookies to the next hop."""
-    current = ensure_supported_host(url, ("bilibili.com",), "Bilibili")
+    current = _ensure_bilibili_url(url, "Bilibili")
     for _ in range(max_redirects + 1):
         response = requests.get(
             current,
-            headers={"User-Agent": USER_AGENT, "Referer": "https://www.bilibili.com/"},
+            headers={"User-Agent": user_agent, "Referer": "https://www.bilibili.com/"},
             cookies=cookies,
             timeout=30,
             allow_redirects=False,
         )
+        _require_no_challenge(response)
         if 300 <= int(getattr(response, 'status_code', 200)) < 400:
             location = str((getattr(response, 'headers', {}) or {}).get('location') or '').strip()
             if not location:
                 response.raise_for_status()
                 return response
-            current = ensure_supported_host(urljoin(current, location), ("bilibili.com",), "Bilibili redirect")
+            current = _ensure_bilibili_url(urljoin(current, location), "Bilibili redirect")
+            _check_bilibili_redirect(current)
             continue
         return response
     raise RuntimeError('Bilibili 页面重定向次数过多')
@@ -185,6 +328,11 @@ class BilibiliAdapter(BasePlatformAdapter):
     supported_hosts = ("bilibili.com", "b23.tv")
     download_user_agent = USER_AGENT
 
+    def __init__(self) -> None:
+        strategy = os.environ.get(REQUEST_STRATEGY_ENV, "auto").strip().lower()
+        self.request_strategy = strategy if strategy in {"auto", "browser", "curl"} else "auto"
+        self.download_user_agent = CURL_USER_AGENT if self.request_strategy == "curl" else USER_AGENT
+
     def can_handle(self, raw_link: str) -> bool:
         try:
             candidate = extract_first_url(raw_link)
@@ -203,66 +351,61 @@ class BilibiliAdapter(BasePlatformAdapter):
         parsed = urlparse(candidate)
         host = get_url_host(candidate)
         if host_matches(host, ("b23.tv",)):
-            response = requests.get(
-                candidate,
-                headers={"User-Agent": USER_AGENT},
-                timeout=30,
-            )
-            response.raise_for_status()
-            resolved = response.url
-            if not VIDEO_PATH_PATTERN.search(resolved):
-                raise ValueError(f"Unsupported Bilibili short link target: {resolved}")
-            return resolved
+            return self._resolve_short_link(candidate)
         if not (host_matches(host, ("bilibili.com",)) and parsed.path.startswith("/video/")):
-            raise ValueError(f"Unsupported Bilibili page: {candidate}")
+            raise ValueError("Unsupported Bilibili page")
         return candidate
 
-    def fetch_media(self, normalized_link: str) -> MediaFetchResult:
-        ensure_supported_host(normalized_link, ("bilibili.com",), "Bilibili")
-        cookies, cookie_source = load_bilibili_cookies()
-        capture_strategy = "web-playurl-cookie" if cookies else "web-playurl"
-        page_failure = None
-        final_url = normalized_link
-        # Only metadata acquisition falls back. Playurl, entitlement checks,
-        # stream selection and downloading must retain their existing failures.
-        try:
-            page_response = _get_page_with_scoped_cookies(normalized_link, cookies)
-            page_response.raise_for_status()
-            final_url = page_response.url
-            ensure_supported_host(final_url, ("bilibili.com",), "Bilibili redirect")
-            initial_state = self._extract_initial_state(page_response.text)
-            if not isinstance(initial_state, dict):
-                raise RuntimeError("Invalid Bilibili initial state JSON")
-            video_data = initial_state.get("videoData") or {}
-            if not isinstance(video_data, dict) or not video_data.get("bvid") or not (
-                video_data.get("cid") or video_data.get("pages")
-            ):
-                raise RuntimeError("Failed to extract Bilibili bvid/cid from page state")
-        except (requests.RequestException, RuntimeError, json.JSONDecodeError) as page_error:
-            # Do not mask unsupported input or unsafe redirects with an API call.
-            path = urlparse(normalized_link).path
-            if not (BVID_PATTERN.fullmatch(path) or AID_PATTERN.fullmatch(path)):
-                raise
-            page_failure = str(page_error)
+    def _resolve_short_link(self, url: str) -> str:
+        for _ in range(6):
+            response = requests.get(
+                url,
+                headers={"User-Agent": self.download_user_agent},
+                timeout=30,
+                allow_redirects=False,
+            )
             try:
-                video_data = self._fetch_via_view_api(normalized_link, cookies=cookies)
-            except (requests.RequestException, RuntimeError, json.JSONDecodeError) as api_error:
-                raise RuntimeError(
-                    f"Bilibili metadata acquisition failed: web-page: {page_error}; "
-                    f"api-view-fallback: {api_error}"
-                ) from api_error
-            capture_strategy = "api-view-fallback"
+                response.raise_for_status()
+            except requests.HTTPError as error:
+                _, failure = _http_failure(error, stage="short-link")
+                if failure:
+                    raise failure from None
+                raise
+            location = response.headers.get("Location") if 300 <= response.status_code < 400 else None
+            resolved = urljoin(url, location) if location else response.url
+            if location and host_matches(get_url_host(resolved), ("b23.tv",)):
+                url = resolved
+                continue
+            _ensure_bilibili_url(resolved, "Bilibili short link target")
+            _check_bilibili_redirect(resolved)
+            if not urlparse(resolved).path.startswith("/video/"):
+                raise ValueError("Unsupported Bilibili short link target")
+            return resolved
+        raise ValueError("Bilibili 短链重定向次数过多")
 
-        bvid = video_data.get("bvid")
-        cid = video_data.get("cid")
-        pages = video_data.get("pages") or []
-        requested_page = parse_qs(urlparse(normalized_link).query).get("p")
+    def fetch_media(self, normalized_link: str) -> MediaFetchResult:
+        _ensure_bilibili_url(normalized_link, "Bilibili")
+        requested_page = parse_qs(urlparse(normalized_link).query, keep_blank_values=True).get("p")
+        page_number = None
         if requested_page:
             try:
                 page_number = int(requested_page[0])
-            except (TypeError, ValueError):
+            except ValueError:
                 raise ValueError("Bilibili 分 P 参数 p 必须为正整数") from None
-            if page_number < 1 or page_number > len(pages):
+            if page_number < 1:
+                raise ValueError("Bilibili 分 P 参数 p 必须为正整数")
+
+        cookies, cookie_source = load_bilibili_cookies()
+        video_data, final_url, request_user_agent, page_failure = self._fetch_metadata(normalized_link, cookies=cookies)
+        if page_failure is not None:
+            capture_strategy = "api-view-fallback"
+        else:
+            capture_strategy = "web-playurl-cookie" if cookies else "web-playurl"
+        bvid = video_data.get("bvid")
+        cid = video_data.get("cid")
+        pages = video_data.get("pages") or []
+        if page_number is not None:
+            if page_number > len(pages):
                 raise ValueError("Bilibili 分 P 参数 p 超出视频分集范围")
             cid = pages[page_number - 1].get("cid")
         elif cid is None:
@@ -271,7 +414,9 @@ class BilibiliAdapter(BasePlatformAdapter):
         if not bvid or cid is None:
             raise RuntimeError("Failed to extract Bilibili bvid/cid from page state")
 
-        playurl_payload = self._fetch_playurl(bvid=bvid, cid=cid, referer=final_url, cookies=cookies)
+        playurl_payload = self._fetch_playurl(
+            bvid=bvid, cid=cid, referer=final_url, cookies=cookies, user_agent=request_user_agent,
+        )
         dash = (playurl_payload.get("dash") or {})
         video_streams = self._build_video_streams(
             dash.get("video") or [],
@@ -294,7 +439,9 @@ class BilibiliAdapter(BasePlatformAdapter):
                 container=playurl_payload.get("format"),
             )
             stream_layout = "progressive"
-        subtitle_tracks = self._fetch_subtitle_tracks(bvid=bvid, cid=cid, referer=final_url, cookies=cookies)
+        subtitle_tracks = self._fetch_subtitle_tracks(
+            bvid=bvid, cid=cid, referer=final_url, cookies=cookies, user_agent=request_user_agent,
+        )
         if not video_streams:
             raise RuntimeError("No Bilibili video streams found in playurl response")
         if stream_layout == "dash" and not audio_streams:
@@ -340,7 +487,83 @@ class BilibiliAdapter(BasePlatformAdapter):
                 "content_scope": 'interactive-node' if ((video_data.get('rights') or {}).get('is_stein_gate') or video_data.get('stein_guide')) else 'selected-page',
                 "scope_warning": '互动视频仅导出当前节点，未包含其他剧情分支' if ((video_data.get('rights') or {}).get('is_stein_gate') or video_data.get('stein_guide')) else ('仅导出当前分 P，未包含其他分 P' if len(pages) > 1 else None),
             },
+            request_user_agent=request_user_agent,
         )
+
+    def _fetch_metadata(self, normalized_link: str, *, cookies) -> tuple[dict[str, Any], str, str, str | None]:
+        path = urlparse(normalized_link).path
+        can_use_view_api = BVID_PATTERN.fullmatch(path) or AID_PATTERN.fullmatch(path)
+        user_agent = self.download_user_agent
+        causes: list[str] = []
+        while True:
+            strategy = "curl" if user_agent == CURL_USER_AGENT else "browser"
+            final_url = normalized_link
+            try:
+                response = _get_page_with_scoped_cookies(normalized_link, cookies, user_agent=user_agent)
+                response.raise_for_status()
+                final_url = _ensure_bilibili_url(response.url, "Bilibili redirect")
+                _check_bilibili_redirect(final_url)
+                data = self._extract_page_metadata(response.text)
+                return data, final_url, user_agent, None
+            except (requests.RequestException, RuntimeError, json.JSONDecodeError) as error:
+                page_status, page_failure = _http_failure(error, stage="metadata")
+                page_reason = _metadata_reason(error, page_status)
+                causes.append(f"{strategy} web-page: {page_reason}")
+                if page_failure and (not can_use_view_api or page_failure.code in EXPLICIT_DENIAL_MESSAGES):
+                    page_failure.causes = causes
+                    raise page_failure from None
+                if not can_use_view_api:
+                    raise
+
+            try:
+                data = self._fetch_via_view_api(normalized_link, cookies=cookies, user_agent=user_agent)
+                return data, final_url, user_agent, page_reason
+            except (requests.RequestException, RuntimeError, json.JSONDecodeError) as error:
+                api_status, api_failure = _http_failure(error, stage="metadata")
+                api_reason = _metadata_reason(error, api_status)
+                causes.append(f"{strategy} api-view-fallback: {api_reason}")
+                if (
+                    self.request_strategy == "auto"
+                    and user_agent == USER_AGENT
+                    and page_status in COMPATIBILITY_STATUSES
+                    and page_failure and page_failure.code == "upstream_access_rejected"
+                    and api_status in COMPATIBILITY_STATUSES
+                    and api_failure and api_failure.code == "upstream_access_rejected"
+                ):
+                    user_agent = CURL_USER_AGENT
+                    continue
+                if api_failure:
+                    api_failure.causes = causes
+                    raise api_failure from None
+                if page_status is not None or len(causes) > 2:
+                    failure = _upstream_failure("parser_failed", "metadata", "Bilibili metadata acquisition failed")
+                    failure.causes = causes
+                    raise failure from None
+                raise RuntimeError(
+                    f"Bilibili metadata acquisition failed: web-page: {page_reason}; api-view-fallback: {api_reason}"
+                ) from None
+
+    def _extract_page_metadata(self, html: str) -> dict[str, Any]:
+        try:
+            initial_state = self._extract_initial_state(html)
+            if not isinstance(initial_state, dict):
+                raise RuntimeError("Invalid Bilibili initial state JSON")
+            video_data = initial_state.get("videoData") or {}
+            if not isinstance(video_data, dict) or not video_data.get("bvid") or not (
+                video_data.get("cid") or video_data.get("pages")
+            ):
+                raise RuntimeError("Failed to extract Bilibili bvid/cid from page state")
+        except (RuntimeError, json.JSONDecodeError):
+            # A normal page can contain a login button. Check its title and headings.
+            text = html[:8192]
+            if text.lstrip().startswith("<"):
+                headings = re.findall(r"<(?:title|h[12])\b[^>]*>([^<]+)</(?:title|h[12])\s*>", text, flags=re.I)
+                text = " ".join(headings)
+            code = _explicit_denial(text)
+            if code:
+                raise _upstream_failure(code, "metadata", f"Bilibili {EXPLICIT_DENIAL_MESSAGES[code]}") from None
+            raise
+        return video_data
 
     def _extract_initial_state(self, html: str) -> dict[str, Any]:
         match = INITIAL_STATE_PATTERN.search(html)
@@ -348,9 +571,9 @@ class BilibiliAdapter(BasePlatformAdapter):
             raise RuntimeError("Failed to locate Bilibili initial state JSON")
         return json.loads(match.group(1))
 
-    def _fetch_via_view_api(self, normalized_link: str, *, cookies=None) -> dict[str, Any]:
+    def _fetch_via_view_api(self, normalized_link: str, *, cookies=None, user_agent: str | None = None) -> dict[str, Any]:
         """Fetch video metadata only; reuse the existing playurl/download path."""
-        ensure_supported_host(normalized_link, ("bilibili.com",), "Bilibili")
+        _ensure_bilibili_url(normalized_link, "Bilibili")
         path = urlparse(normalized_link).path
         bv_match = BVID_PATTERN.fullmatch(path)
         av_match = AID_PATTERN.fullmatch(path)
@@ -363,7 +586,7 @@ class BilibiliAdapter(BasePlatformAdapter):
         response = requests.get(
             VIEW_ENDPOINT,
             params=params,
-            headers={"User-Agent": USER_AGENT, "Referer": normalized_link},
+            headers={"User-Agent": user_agent or self.download_user_agent, "Referer": normalized_link},
             cookies=cookies,
             timeout=30,
             allow_redirects=False,
@@ -371,10 +594,10 @@ class BilibiliAdapter(BasePlatformAdapter):
         response.raise_for_status()
         if 300 <= response.status_code < 400:
             raise RuntimeError("Bilibili view API returned an unexpected redirect")
+        _require_no_challenge(response)
         payload = response.json()
         if not isinstance(payload, dict) or payload.get("code") != 0:
-            message = (payload.get("message") or payload.get("code")) if isinstance(payload, dict) else "invalid response"
-            raise RuntimeError(f"Bilibili view API failed: {message}")
+            raise _business_failure(payload, endpoint="view API", stage="metadata")
         data = payload.get("data")
         if not isinstance(data, dict) or not data.get("bvid"):
             raise RuntimeError("Bilibili view API returned invalid video metadata")
@@ -387,7 +610,7 @@ class BilibiliAdapter(BasePlatformAdapter):
             raise RuntimeError("Bilibili view API returned no cid")
         return data
 
-    def _fetch_playurl(self, *, bvid: str, cid: int, referer: str, cookies=None) -> dict[str, Any]:
+    def _fetch_playurl(self, *, bvid: str, cid: int, referer: str, cookies=None, user_agent: str | None = None) -> dict[str, Any]:
         response = requests.get(
             PLAYURL_ENDPOINT,
             params={
@@ -398,26 +621,36 @@ class BilibiliAdapter(BasePlatformAdapter):
                 "fourk": "1",
             },
             headers={
-                "User-Agent": USER_AGENT,
+                "User-Agent": user_agent or self.download_user_agent,
                 "Referer": referer,
             },
             cookies=cookies,
             timeout=30,
+            allow_redirects=False,
         )
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as error:
+            _, failure = _http_failure(error, stage="playurl")
+            if failure:
+                raise failure from None
+            raise
+        if 300 <= getattr(response, "status_code", 200) < 400:
+            raise RuntimeError("Bilibili playurl API returned an unexpected redirect")
         payload = response.json()
-        if payload.get("code") != 0:
-            raise RuntimeError(f"Bilibili playurl API failed: {payload.get('message') or payload.get('code')}")
+        if not isinstance(payload, dict) or payload.get("code") != 0:
+            raise _business_failure(payload, endpoint="playurl API", stage="playurl")
         return payload.get("data") or {}
 
-    def _fetch_subtitle_tracks(self, *, bvid: str, cid: int, referer: str, cookies=None) -> list[SubtitleTrack]:
+    def _fetch_subtitle_tracks(self, *, bvid: str, cid: int, referer: str, cookies=None, user_agent: str | None = None) -> list[SubtitleTrack]:
         try:
             response = requests.get(
                 PLAYER_V2_ENDPOINT,
                 params={"bvid": bvid, "cid": str(cid)},
-                headers={"User-Agent": USER_AGENT, "Referer": referer},
+                headers={"User-Agent": user_agent or self.download_user_agent, "Referer": referer},
                 cookies=cookies,
                 timeout=30,
+                allow_redirects=False,
             )
             response.raise_for_status()
             payload = response.json()
@@ -468,6 +701,7 @@ class BilibiliAdapter(BasePlatformAdapter):
                     bitrate=item.get("bandwidth"),
                     filesize=item.get("size"),
                     quality_label=quality_map.get(quality_id, str(quality_id) if quality_id is not None else None),
+                    alternate_urls=_alternate_stream_urls(item, stream_url),
                 )
             )
         return streams
@@ -487,6 +721,7 @@ class BilibiliAdapter(BasePlatformAdapter):
                     bitrate=item.get("bandwidth"),
                     filesize=item.get("size"),
                     quality_label=str(item.get("id")) if item.get("id") is not None else None,
+                    alternate_urls=_alternate_stream_urls(item, stream_url),
                 )
             )
         return streams
@@ -524,6 +759,7 @@ class BilibiliAdapter(BasePlatformAdapter):
                 container=str(container or "mp4").split(",", 1)[0],
                 filesize=item.get("size"),
                 quality_label=quality_label,
+                alternate_urls=_alternate_stream_urls(item, stream_url),
             )
         ]
 

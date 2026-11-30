@@ -40,6 +40,16 @@ def detect_platform_adapter(raw_link: str) -> BasePlatformAdapter:
     raise ValueError(f"Unsupported platform link: {raw_link}")
 
 
+def media_request_headers(result: MediaFetchResult, adapter, *, normalized_link: str | None = None) -> dict[str, str]:
+    referer = normalized_link or result.source_url
+    if result.platform == 'bilibili':
+        referer = result.final_url or referer
+    return {
+        'User-Agent': result.request_user_agent or getattr(adapter, 'download_user_agent', None) or 'Mozilla/5.0',
+        'Referer': getattr(adapter, 'download_referer', None) or referer,
+    }
+
+
 def sanitize_filename(name: str, max_length: int = 120) -> str:
     cleaned = INVALID_FILENAME_CHARS.sub("_", name).strip().rstrip(".")
     cleaned = re.sub(r"\s+", " ", cleaned)
@@ -463,8 +473,9 @@ def export_resolved_media(
     selected_adapter = adapter
     output_dir = ensure_output_dir(export_request.output_path)
     base_name = sanitize_filename(fetch_result.title)
-    download_user_agent = getattr(selected_adapter, "download_user_agent", None) or "Mozilla/5.0"
-    download_referer = getattr(selected_adapter, "download_referer", normalized_link)
+    request_headers = media_request_headers(fetch_result, selected_adapter, normalized_link=normalized_link)
+    download_user_agent = request_headers['User-Agent']
+    download_referer = request_headers['Referer']
 
     saved_assets: dict[str, object] = {"cover": None, "subtitles": [], "subtitleDetails": []}
     warnings: list[dict[str, object]] = []
@@ -543,6 +554,9 @@ def export_resolved_media(
                 temp_path / "source.mp4",
                 user_agent=download_user_agent,
                 referer=download_referer,
+                **({'alternate_urls': selection.video_stream.alternate_urls, 'range_fallback': True,
+                    'expected_size': selection.video_stream.filesize}
+                   if fetch_result.platform == 'bilibili' else {}),
                 progress_callback=lambda percent: progress(None if percent is None else 20 + percent * .4, '正在下载视频流'),
             )
         if selection.audio_stream is not None:
@@ -554,6 +568,9 @@ def export_resolved_media(
                     temp_path / "audio.m4a",
                     user_agent=download_user_agent,
                     referer=download_referer,
+                    **({'alternate_urls': selection.audio_stream.alternate_urls, 'range_fallback': True,
+                        'expected_size': selection.audio_stream.filesize}
+                       if fetch_result.platform == 'bilibili' else {}),
                     progress_callback=lambda percent: progress(None if percent is None else 62 + percent * .14, '正在下载音频流'),
                 )
         from fetchers.exporters import get_output_format_spec

@@ -362,6 +362,9 @@ python -m uvicorn app:app --host 0.0.0.0 --port 8002
 
 ### 媒体解析运行时与部署诊断
 
+- B站默认启用自动兜底（`STREAMDOCK_BILIBILI_REQUEST_STRATEGY=auto`）：网页和视频信息 API 都被 HTTP 403/412 拒绝时，以兼容请求头再尝试一次元数据解析。管理员可设为 `browser` 只使用原请求方式，或 `curl` 固定使用兼容请求方式，修改后重启服务。兼容请求沿用授权与分 P；验证码、限流和明确的登录/内容权限错误会直接报告。它不能保证恢复所有服务器网络限制。
+- B站媒体下载会在适合重试的访问或网络错误后尝试平台返回的同流备源，再尝试有限字节范围下载。视频清晰度与音轨保持选择结果；分段范围、实际字节数和总长度必须校验通过才会交付文件。普通成功请求不会增加兜底请求。此功能由 Web 和 CLI 共用，不会自动生成 Cookie。
+- 解析失败返回的诊断编号会关联到后台 `media_probe_failure` 日志，记录错误阶段和脱敏的失败原因，便于定位网页、API 或兼容尝试失败。不要将浏览器登录态、完整签名地址或令牌粘贴到公开日志中。
 - `STREAMDOCK_BROWSER_MODE=auto`（默认）先使用 Playwright 自带 Chromium，**只有启动失败**才尝试系统 Chrome；也可设为 `chromium`、`chrome` 或 `disabled`。不在请求期间安装浏览器。`STREAMDOCK_BROWSER_LAUNCH_TIMEOUT_MS=10000` 与 `STREAMDOCK_BROWSER_CONCURRENCY=2` 控制启动及并发；缺少浏览器不影响纯 HTTP 解析或文件转换。
 - `/api/health/ready` 只读取浏览器检查缓存，未主动检查时显示 `unchecked`。在页面“重新检查”或调用 `POST /api/health/browser/refresh` 后，服务账号会实际启动浏览器并执行本地 JavaScript/DOM 检查，结果缓存 5 分钟。此检查**不证明**媒体平台可访问。
 - `GET /api/media/auth` 只返回六个平台的配置状态；`PUT/DELETE /api/media/auth/{platform}` 粘贴导入或撤销 Cookie，`POST /api/media/auth/{platform}/import` 可上传单行 Cookie Header、Netscape Cookie 文件或不含 localStorage 的 Playwright Cookie 状态。文件只接受所选平台域名的根路径 Cookie；不导入完整浏览器档案。`POST /api/media/auth/{platform}/verify` 每平台每分钟至多一次，目前仅 B站能作登录态专用验证，其余平台返回 `unknown`，不能将导入成功标为有效。服务器导入凭据要求 HTTPS；应用会话令牌与媒体平台授权互不替代。默认仅当前服务进程内存保存授权，重启失效。

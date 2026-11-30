@@ -113,7 +113,7 @@ def classify_probe_exception(exc: Exception) -> dict[str, Any]:
         if exc.platform:
             info['platform'] = exc.platform
         if exc.causes:
-            info['causes'] = [_last_error_line(cause, '阶段失败') for cause in exc.causes[:3]]
+            info['causes'] = [_last_error_line(cause, '阶段失败') for cause in exc.causes[:6]]
         return info
     if isinstance(exc, requests.HTTPError) and exc.response is not None:
         status = exc.response.status_code

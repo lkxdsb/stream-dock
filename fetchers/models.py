@@ -14,6 +14,7 @@ class MediaStream:
     bitrate: int | None = None
     filesize: int | None = None
     quality_label: str | None = None
+    alternate_urls: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class MediaFetchResult:
     image_assets: list[ImageAsset] = field(default_factory=list)
     subtitle_tracks: list[SubtitleTrack] = field(default_factory=list)
     metadata: dict[str, object] = field(default_factory=dict)
+    request_user_agent: str | None = None
 
 
 @dataclass(frozen=True)

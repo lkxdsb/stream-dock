@@ -112,8 +112,16 @@ def _download(stream: MediaStream, path: Path, headers: dict[str, str], deadline
         return expected_duration
     if stream.url.startswith(('ytdlp:', 'ytdlp+chrome:')):
         raise ValueError('诊断完整下载暂不支持 yt-dlp 虚拟地址')
-    with scoped_request('get', stream.url, headers=headers, timeout=(5, 15), stream=True) as response:
+    range_total = None
+    with scoped_request('get', stream.url, headers={**headers, 'Accept-Encoding': 'identity'}, timeout=(5, 15), stream=True) as response:
         response.raise_for_status()
+        if response.status_code == 206:
+            match = re.fullmatch(r'bytes 0-(\d+)/(\d+)', response.headers.get('Content-Range', ''))
+            if not match or int(match.group(1)) + 1 != int(match.group(2)):
+                raise RuntimeError('资源只返回部分范围，无法判定完整下载')
+            range_total = int(match.group(2))
+            if range_total > MAX_BYTES:
+                raise RuntimeError('完整资源超过诊断字节上限')
         content_type = str(response.headers.get('content-type') or '').lower()
         if content_type.startswith(('text/', 'application/xml', 'application/json')):
             raise RuntimeError('上游返回非媒体响应')
@@ -136,6 +144,10 @@ def _download(stream: MediaStream, path: Path, headers: dict[str, str], deadline
         raise RuntimeError('下载资源为空')
     if declared_length.isdigit() and size != int(declared_length):
         raise RuntimeError('实际下载字节数与资源声明长度不符')
+    if range_total is not None and size != range_total:
+        raise RuntimeError('实际下载范围与完整资源长度不符')
+    if stream.filesize is not None and size != stream.filesize:
+        raise RuntimeError('实际下载字节数与平台声明长度不符')
     return None
 
 
