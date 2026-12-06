@@ -53,13 +53,13 @@ StreamDock 是一个本地优先的媒体解析与文件处理工作台。它将
 | 视频号 | 分享链接、预览接口、浏览器回退 |
 | YouTube | 公开视频格式枚举、音视频合并 |
 | TikTok | 公开分享页、候选源与浏览器回退 |
-| X / Twitter | 推文视频变体与码率选择 |
+| X / Twitter | 推文原生视频、公开 SDK 兜底与码率选择 |
 
 支持单项与批量媒体任务、封面保存、后台字幕生成，以及任务暂停、恢复和重试。平台访问条件以当前账号权限和登录状态为准。
 
 ### 文件格式转换
 
-- 当前能力矩阵登记了 **179 条去重转换路径、76 种格式**；其中 163 条为本地能力，16 条为专业工具建议。
+- 当前能力矩阵登记了 179 条转换记录；合并格式别名后为 **173 条转换路径、74 种格式**，其中 157 条为本地能力，16 条为专业工具建议。
 - 成熟路径使用 Pillow、openpyxl、python-docx、FFmpeg 等本地引擎。
 - Office 与开放文档格式可调用 LibreOffice；复杂排版、公式、批注和动画可能有损。
 - 支持格式探测、目标格式校验、同格式批量任务、可编辑的待处理清单、批次历史恢复、超时控制和结果打开。
@@ -71,7 +71,7 @@ StreamDock 是一个本地优先的媒体解析与文件处理工作台。它将
 <details>
 <summary><strong>展开查看完整文件转换矩阵</strong></summary>
 
-> `stable` 与 `basic` 共 163 条已登记本地路径；实际可用性仍取决于 FFmpeg、LibreOffice、PDF 引擎等运行时依赖。`vendor` 共 16 条，仅提供专业工具建议，不会生成伪造结果。
+> `stable` 与 `basic` 合并格式别名后共 157 条本地路径；实际可用性仍取决于 FFmpeg、LibreOffice、PDF 引擎等运行时依赖。`vendor` 共 16 条，仅提供专业工具建议。下表按原始登记列出，包含 `jpeg`、`markdown` 等别名。
 
 | 分类 | 转换路径 |
 | --- | --- |
@@ -267,20 +267,33 @@ sd ./project --to zip -o ./archives
 sd ./report.csv --to json --json
 ```
 
-媒体命令支持作品探测、选流、下载和批量输入。
+输入媒体链接或带链接的分享文案，会直接按默认画质下载，完成后退出；视频默认保存 MP4，音频保存 M4A，图文保存原图及 ZIP。需要时用参数指定格式或平台提供的画质标签，也可先探测可选流。
 
 ```bash
+sd "链接或分享文案" -o ./downloads
+sd "链接" --quality "1080P" --save-assets
+sd "链接" --format mp3 -o ./audio
 sd media probe "链接或分享文案"
 sd media download "链接" -o ./downloads
-sd media download "链接" --format mp3 -o ./audio
 sd media download "链接" --stream "sid:..." --save-assets
 sd media download --input-file links.txt -o ./downloads
 ```
 
-`--cookies-file` 可读取受支持平台的 Cookie 文件。`--save-assets` 保存封面和原生字幕，需要本地语音识别时可设置 `--subtitle-strategy native-asr`。
+`--cookies-file` 可为本次命令导入 B站、抖音、快手、微博、小红书、视频号的 Cookie；配置成功不代表登录态已验证。`--save-assets` 保存封面和原生字幕，需要本地语音识别时可设置 `--subtitle-strategy native-asr`。画质取决于平台返回的资源与账号权限。
+
+视频转换可设置码率、音频采样率和编码方式。默认使用软件编码；`videotoolbox` 仅适用于 MP4，需本机 FFmpeg 和 Apple 硬件支持，已知不支持时会在试运行和执行前明确报错。MP4 的正码率设置与 `--video-crf` 不能同时指定，VideoToolbox 也不接受 CRF。显式设置音频码率或正数采样率时，输入须含音轨；采样率 `0` 表示使用默认设置。
+
+```bash
+sd ./clip.mov --to mp4 --video-bitrate 2000 --audio-sample-rate 48000
+sd ./clip.mov --to mp4 --hardware-acceleration videotoolbox
+```
+
+终端结果会显示作者、实际选中流、路径引擎、输出路径与批次汇总；范围限制、转换损失和附件警告写入标准错误。路径引擎说明所选转换路线使用的工具，包含备选引擎时不表示本次全部使用。媒体“结构校验通过”表示已检查文件结构，不代表已完整解码。
 
 ```bash
 sd formats --from png
+sd formats --media
+sd doctor --for convert --from docx --to rtf
 sd doctor
 sd --help
 ```
@@ -362,8 +375,19 @@ python -m uvicorn app:app --host 0.0.0.0 --port 8002
 
 ### 媒体解析运行时与部署诊断
 
-- B站默认启用自动兜底（`STREAMDOCK_BILIBILI_REQUEST_STRATEGY=auto`）：网页和视频信息 API 都被 HTTP 403/412 拒绝时，以兼容请求头再尝试一次元数据解析。管理员可设为 `browser` 只使用原请求方式，或 `curl` 固定使用兼容请求方式，修改后重启服务。兼容请求沿用授权与分 P；验证码、限流和明确的登录/内容权限错误会直接报告。它不能保证恢复所有服务器网络限制。
+- 抖音浏览器兜底按目标作品 ID 匹配详情，从该作品的详情中取得播放地址；页面动画和其他推荐资源不会当成目标视频交付。访客解析使用浏览器自身的 User-Agent，并将其沿用到下载请求。
+- CLI 的浏览器临时文件使用独立短目录，下载结果仍保存在指定输出目录；父进程会在完成、超时或取消后清理临时目录。
+- 媒体输出文件名按 UTF-8 字节预算截断，主标题 120 字节、附件标签 48 字节，避免长中文或 emoji 标题超过文件系统限制；作品展示标题保留。
+- 若出现 `tls_certificate_error`，检查服务账号能否正常读写浏览器的 NSS 证书库，以及它是否信任系统或公司代理的 CA。HTTP 客户端能访问，不代表浏览器已加载相同信任配置；无需关闭 HTTPS 校验。
+- TikTok 元数据与 yt-dlp 下载在明确的证书校验失败后，会在原调用时限内尝试一次现有系统信任库，全程保留 HTTPS 校验；限流、代理拒绝及登录要求不会因此自动重试。元数据必须包含匹配的作品 ID 和视频流，下载必须实际产生非空文件。
+- X 页面无法解析时默认尝试已安装 yt-dlp SDK 的公开元数据接口，再直接下载其返回的原生 MP4 流。必须确认返回的实际推文 ID 与目标一致；仅含引用视频、包含多个原生视频或无法确认原帖关系的转推会明确失败，避免下载其他作品。登录、验证和限流要求仍会停止采集。
+- 小红书支持 `xhslink.cn` 分享短链及官方 Rednote 跳转，页面和浏览器回退均按目标笔记 ID 取媒体。官方登录页、不可用页或仅有推荐内容时会报告失败；不会从主页或推荐列表任选视频。
+- 快手支持官方 `www.gifshow.com` 与 `*.m.chenzhongtech.com` 移动页面的 `photo` / `long-video` 路由，短链最终 URL 按完整地址校验并保留目标和查询参数。链接识别通过后仍需平台返回可用媒体；授权域、请求头和媒体解析策略不变。
+
+- B站默认启用自动兜底（`STREAMDOCK_BILIBILI_REQUEST_STRATEGY=auto`），无需手动开关：网页解析失败或网页要求验证时，可以继续读取独立的官方公开 view API；浏览器元数据接口遇到兼容性拒绝时，最多切换一次兼容元数据 UA。管理员可设为 `browser` 固定浏览器元数据 UA，或 `curl` 固定兼容元数据 UA。API 或下载明确要求验证、登录、权限或限流时停止并报告，不会自动完成交互验证。兼容请求沿用授权与分 P，不能保证恢复所有服务器网络限制。
+- B站的元数据请求与媒体下载分开选择 UA：即使解析使用 curl，CDN 下载与资源抽样仍使用浏览器 UA 和作品 Referer。
 - B站媒体下载会在适合重试的访问或网络错误后尝试平台返回的同流备源，再尝试有限字节范围下载。视频清晰度与音轨保持选择结果；分段范围、实际字节数和总长度必须校验通过才会交付文件。普通成功请求不会增加兜底请求。此功能由 Web 和 CLI 共用，不会自动生成 Cookie。
+- 兼容 CDN 在 HTTP 200 中附带完整 `Content-Range` 的响应，仅接受从零开始、完整覆盖 `0..N-1/N` 的对象，并核对声明长度、实际字节数及平台大小。部分区间、截断、超长、错误编码或登录/验证响应仍会拒绝。
 - 解析失败返回的诊断编号会关联到后台 `media_probe_failure` 日志，记录错误阶段和脱敏的失败原因，便于定位网页、API 或兼容尝试失败。不要将浏览器登录态、完整签名地址或令牌粘贴到公开日志中。
 - `STREAMDOCK_BROWSER_MODE=auto`（默认）先使用 Playwright 自带 Chromium，**只有启动失败**才尝试系统 Chrome；也可设为 `chromium`、`chrome` 或 `disabled`。不在请求期间安装浏览器。`STREAMDOCK_BROWSER_LAUNCH_TIMEOUT_MS=10000` 与 `STREAMDOCK_BROWSER_CONCURRENCY=2` 控制启动及并发；缺少浏览器不影响纯 HTTP 解析或文件转换。
 - `/api/health/ready` 只读取浏览器检查缓存，未主动检查时显示 `unchecked`。在页面“重新检查”或调用 `POST /api/health/browser/refresh` 后，服务账号会实际启动浏览器并执行本地 JavaScript/DOM 检查，结果缓存 5 分钟。此检查**不证明**媒体平台可访问。

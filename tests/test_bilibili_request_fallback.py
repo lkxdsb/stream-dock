@@ -9,6 +9,7 @@ from fetchers.adapters.bilibili import (
     PLAYURL_ENDPOINT,
     USER_AGENT,
     VIEW_ENDPOINT,
+    _http_failure,
     reset_manual_cookie_overrides,
     set_manual_cookie_overrides,
 )
@@ -28,6 +29,14 @@ PLAYBACK_DATA = {
 }
 SIGNED_VALUE = 'privateSignedValue'
 COOKIE_VALUE = 'local-session-token'
+# Reduced from the real HTTP412 API body captured during round4. The only
+# occurrences of captcha are presentation classes, not an interactive prompt.
+SECURITY_POLICY_HTML = '''<!doctype html><html><head>
+<title>出错啦! - bilibili.com</title>
+<style>.captcha-content { display:none }.captcha-img { width: 100% }</style>
+</head><body><div class="captcha-content"><img class="captcha-img"></div>
+<p>错误号: 412</p><p>由于触发哔哩哔哩安全风控策略，该次访问请求被拒绝。</p>
+</body></html>'''
 
 
 def response(url, *, status=200, body='', payload=None, headers=None):
@@ -87,20 +96,21 @@ def request_sequence(calls):
 
 def test_auto_retries_metadata_once_with_curl_and_preserves_credentials_and_part(transport):
     calls = transport(response(URL, status=412), response(VIEW_ENDPOINT, status=403),
-                      response(URL, status=403), view_metadata(), playurl(), subtitles())
+                      view_metadata(), playurl(), subtitles())
 
     result = BilibiliAdapter().fetch_media(URL)
 
     assert request_sequence(calls) == [
-        (URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT), (URL, CURL_UA),
-        (VIEW_ENDPOINT, CURL_UA), (PLAYURL_ENDPOINT, CURL_UA), (PLAYER_V2_ENDPOINT, CURL_UA),
+        (URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT), (VIEW_ENDPOINT, CURL_UA),
+        (PLAYURL_ENDPOINT, CURL_UA), (PLAYER_V2_ENDPOINT, CURL_UA),
     ]
     assert all(call['cookies'] == {'SESSDATA': COOKIE_VALUE, 'bili_jct': 'csrf-fixture'} for _, call in calls)
-    assert calls[3][1]['headers']['Referer'] == URL
-    assert calls[4][1]['params']['cid'] == calls[5][1]['params']['cid'] == '202'
+    assert calls[2][1]['headers']['Referer'] == URL
+    assert calls[3][1]['params']['cid'] == calls[4][1]['params']['cid'] == '202'
     assert result.metadata['capture_strategy'] == 'api-view-fallback'
     assert result.metadata['cid'] == 202
-    assert result.request_user_agent == CURL_UA
+    assert result.request_user_agent == USER_AGENT
+    assert result.metadata['metadata_request_strategy'] == 'curl'
 
 
 def test_successful_browser_request_uses_no_extra_metadata_attempts(transport):
@@ -110,6 +120,36 @@ def test_successful_browser_request_uses_no_extra_metadata_attempts(transport):
 
     assert request_sequence(calls) == [(URL, USER_AGENT), (PLAYURL_ENDPOINT, USER_AGENT), (PLAYER_V2_ENDPOINT, USER_AGENT)]
     assert result.request_user_agent == USER_AGENT
+
+
+def test_api_policy_html_with_captcha_classes_is_an_ordinary_access_rejection():
+    denied = response(VIEW_ENDPOINT, status=412, body=SECURITY_POLICY_HTML)
+    with pytest.raises(requests.HTTPError) as caught:
+        denied.raise_for_status()
+
+    status, failure = _http_failure(caught.value, stage='metadata')
+
+    assert status == 412
+    assert failure.code == 'upstream_access_rejected'
+
+
+def test_auto_recovers_page_200_parse_failure_with_api_only_compatibility(transport):
+    empty_page = response(URL, body='window.__INITIAL_STATE__={"videoData":{}};')
+    calls = transport(empty_page, response(VIEW_ENDPOINT, status=412, body=SECURITY_POLICY_HTML),
+                      view_metadata(), playurl(), subtitles())
+
+    result = BilibiliAdapter().fetch_media(URL)
+
+    assert result.title == 'Fixture'
+    assert result.metadata['cid'] == 202
+    assert result.metadata['capture_strategy'] == 'api-view-fallback'
+    assert result.metadata['metadata_request_strategy'] == 'curl'
+    assert result.request_user_agent == USER_AGENT
+    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT),
+                                       (VIEW_ENDPOINT, CURL_UA), (PLAYURL_ENDPOINT, CURL_UA),
+                                       (PLAYER_V2_ENDPOINT, CURL_UA)]
+    assert calls[2][1]['params'] == {'bvid': VIDEO_ID}
+    assert calls[3][1]['params']['cid'] == '202'
 
 
 def test_browser_strategy_keeps_existing_view_fallback_and_disables_curl_retry(monkeypatch, transport):
@@ -129,7 +169,7 @@ def test_curl_strategy_applies_to_short_link_and_stays_local_to_adapter(monkeypa
     curl_adapter = BilibiliAdapter()
     calls = transport(response(URL), video_page(), playurl(), subtitles(), video_page(), playurl(), subtitles())
 
-    assert curl_adapter.fetch_media(curl_adapter.normalize_link(SHORT_URL)).request_user_agent == CURL_UA
+    assert curl_adapter.fetch_media(curl_adapter.normalize_link(SHORT_URL)).request_user_agent == USER_AGENT
     assert browser_adapter.fetch_media(URL).request_user_agent == USER_AGENT
 
     assert request_sequence(calls) == [
@@ -139,11 +179,11 @@ def test_curl_strategy_applies_to_short_link_and_stays_local_to_adapter(monkeypa
 
 
 def test_successful_retry_does_not_change_future_fetches_on_same_adapter(transport):
-    calls = transport(response(URL, status=403), response(VIEW_ENDPOINT, status=412), video_page(),
+    calls = transport(response(URL, status=403), response(VIEW_ENDPOINT, status=412), view_metadata(),
                       playurl(), subtitles(), video_page(), playurl(), subtitles())
     adapter = BilibiliAdapter()
 
-    assert adapter.fetch_media(URL).request_user_agent == CURL_UA
+    assert adapter.fetch_media(URL).request_user_agent == USER_AGENT
     assert adapter.fetch_media(URL).request_user_agent == USER_AGENT
     assert request_sequence(calls)[5:] == [(URL, USER_AGENT), (PLAYURL_ENDPOINT, USER_AGENT), (PLAYER_V2_ENDPOINT, USER_AGENT)]
 
@@ -151,10 +191,12 @@ def test_successful_retry_does_not_change_future_fetches_on_same_adapter(transpo
 @pytest.mark.parametrize(('status', 'body', 'expected_code'), [
     (401, '', 'authentication_required'),
     (429, '', 'rate_limited'),
-    (403, '<title>CAPTCHA verification required</title>', 'verification_required'),
     (412, '请先登录后再继续', 'authentication_required'),
     (403, '当前账号没有权限访问该视频', 'content_entitlement_required'),
-    (200, '<title>人机验证</title>', 'verification_required'),
+    (403, '<html><body><div>请先登录后再继续</div></body></html>', 'authentication_required'),
+    (403, '<html><body><div>当前账号没有权限访问该视频</div></body></html>', 'content_entitlement_required'),
+    (412, '<html><p>请求过于频繁，请稍后再试</p></html>', 'rate_limited'),
+    (412, '<html><title>安全验证</title><div>请先登录后再继续</div></html>', 'authentication_required'),
 ])
 def test_explicit_page_denials_stop_metadata_search(transport, status, body, expected_code):
     calls = transport(response(URL, status=status, body=body))
@@ -164,6 +206,33 @@ def test_explicit_page_denials_stop_metadata_search(transport, status, body, exp
 
     assert caught.value.code == expected_code
     assert request_sequence(calls) == [(URL, USER_AGENT)]
+
+
+@pytest.mark.parametrize(('status', 'body', 'headers'), [
+    (403, '<title>CAPTCHA verification required</title>', {}),
+    (412, '<title>安全验证</title>', {}),
+    (200, '<title>人机验证</title>', {}),
+    (200, '<html>Please wait</html>', {'CF-Mitigated': 'challenge'}),
+])
+def test_page_verification_allows_independent_public_view_api(transport, status, body, headers):
+    calls = transport(response(URL, status=status, body=body, headers=headers),
+                      view_metadata(), playurl(), subtitles())
+    result = BilibiliAdapter().fetch_media(URL)
+    assert result.metadata['capture_strategy'] == 'api-view-fallback'
+    assert result.request_user_agent == USER_AGENT
+    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT),
+                                       (PLAYURL_ENDPOINT, USER_AGENT), (PLAYER_V2_ENDPOINT, USER_AGENT)]
+
+
+def test_page_verification_then_rejected_view_api_uses_bounded_metadata_compatibility(transport):
+    calls = transport(response(URL, body='<title>安全验证</title>'),
+                      response(VIEW_ENDPOINT, status=403), view_metadata(), playurl(), subtitles())
+    result = BilibiliAdapter().fetch_media(URL)
+    assert result.metadata['metadata_request_strategy'] == 'curl'
+    assert result.request_user_agent == USER_AGENT
+    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT),
+                                       (VIEW_ENDPOINT, CURL_UA), (PLAYURL_ENDPOINT, CURL_UA),
+                                       (PLAYER_V2_ENDPOINT, CURL_UA)]
 
 
 def test_login_redirect_stops_before_sending_cookies_to_login_page(transport):
@@ -205,7 +274,7 @@ def test_metadata_exhaustion_retains_safe_statuses_from_both_attempts(transport)
     signed_url = f'{VIEW_ENDPOINT}?sig={SIGNED_VALUE}'
     denial_body = f'Cookie: SESSDATA={COOKIE_VALUE}'
     calls = transport(response(URL, status=412), response(signed_url, status=403, body=denial_body),
-                      response(URL, status=403), response(signed_url, status=412, body=denial_body))
+                      response(signed_url, status=412, body=denial_body))
 
     with pytest.raises(MediaProbeError) as caught:
         BilibiliAdapter().fetch_media(URL)
@@ -214,21 +283,21 @@ def test_metadata_exhaustion_retains_safe_statuses_from_both_attempts(transport)
     assert error.stage == 'metadata'
     assert error.causes == [
         'browser web-page: HTTP 412', 'browser api-view-fallback: HTTP 403',
-        'curl web-page: HTTP 403', 'curl api-view-fallback: HTTP 412',
+        'curl api-view-fallback: HTTP 412',
     ]
     assert SIGNED_VALUE not in str(error) + str(error.causes)
     assert COOKIE_VALUE not in str(error) + str(error.causes)
-    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT), (URL, CURL_UA), (VIEW_ENDPOINT, CURL_UA)]
+    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT), (VIEW_ENDPOINT, CURL_UA)]
 
 
 def test_playback_permission_failure_after_retry_never_restarts_metadata(transport):
-    calls = transport(response(URL, status=412), response(VIEW_ENDPOINT, status=403), video_page(),
+    calls = transport(response(URL, status=412), response(VIEW_ENDPOINT, status=403), view_metadata(),
                       response(PLAYURL_ENDPOINT, payload={'code': -403, 'message': '无权访问该视频'}))
 
     with pytest.raises(RuntimeError, match='playurl.*无权访问'):
         BilibiliAdapter().fetch_media(URL)
 
-    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT), (URL, CURL_UA), (PLAYURL_ENDPOINT, CURL_UA)]
+    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT), (VIEW_ENDPOINT, CURL_UA), (PLAYURL_ENDPOINT, CURL_UA)]
 
 
 def test_api_redirect_does_not_forward_cookie_to_untrusted_host(transport):
@@ -282,6 +351,94 @@ def test_ordinary_login_button_does_not_block_view_api_fallback(transport):
                                        (PLAYURL_ENDPOINT, USER_AGENT), (PLAYER_V2_ENDPOINT, USER_AGENT)]
 
 
+def test_ordinary_body_login_button_does_not_block_view_api_fallback(transport):
+    page = response(URL, body='<html><title>Bilibili</title><main><button>请登录</button></main></html>')
+    calls = transport(page, view_metadata(), playurl(), subtitles())
+
+    result = BilibiliAdapter().fetch_media(URL)
+
+    assert result.request_user_agent == USER_AGENT
+    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT),
+                                       (PLAYURL_ENDPOINT, USER_AGENT), (PLAYER_V2_ENDPOINT, USER_AGENT)]
+
+
+@pytest.mark.parametrize(('prompt', 'expected_code', 'retry_after'), [
+    ('请先登录', 'authentication_required', None),
+    ('权限不足', 'content_entitlement_required', None),
+    ('请求过于频繁', 'rate_limited', 17),
+])
+def test_view_api_visible_button_denials_stop_before_compatibility(transport, prompt, expected_code, retry_after):
+    denied = response(VIEW_ENDPOINT, status=403,
+                      body=f'<html><title>Denied</title><button>{prompt}</button></html>',
+                      headers={'Retry-After': '17'})
+    # A later success is available so an incorrect retry cannot hide behind an
+    # exhausted transport fixture. The denial must terminate this operation.
+    calls = transport(response(URL, status=403), denied, view_metadata(), playurl(), subtitles())
+
+    with pytest.raises(MediaProbeError) as caught:
+        BilibiliAdapter().fetch_media(URL)
+
+    assert caught.value.code == expected_code
+    assert caught.value.retry_after == retry_after
+    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT)]
+
+
+@pytest.mark.parametrize('noise', [
+    '<script>const messages = {captcha: "验证码"};</script>',
+    '<footer>遇到问题可尝试安全验证</footer>',
+])
+def test_default_auto_uses_view_api_when_412_template_mentions_verification(transport, noise):
+    page = response(URL, status=412, body='<html><title>出错啦 - 哔哩哔哩</title>' + noise + '</html>')
+    calls = transport(page, view_metadata(), playurl(), subtitles())
+    result = BilibiliAdapter().fetch_media(URL)
+    assert result.metadata['capture_strategy'] == 'api-view-fallback'
+    assert result.request_user_agent == USER_AGENT
+    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT),
+                                       (PLAYURL_ENDPOINT, USER_AGENT), (PLAYER_V2_ENDPOINT, USER_AGENT)]
+
+
+def test_default_auto_keeps_api_verification_denial_after_generic_412(transport):
+    calls = transport(response(URL, status=412, body='<html><script>"验证码"</script></html>'),
+                      response(VIEW_ENDPOINT, payload={'code': -352, 'message': '风控校验失败'}))
+    with pytest.raises(MediaProbeError) as caught:
+        BilibiliAdapter().fetch_media(URL)
+    assert caught.value.code == 'verification_required'
+    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT)]
+
+
+@pytest.mark.parametrize('prompt', [
+    '<div>请完成安全验证后重试</div>',
+    '<button>点击完成安全验证</button>',
+])
+def test_view_api_visible_body_verification_stops_metadata_search(transport, prompt):
+    calls = transport(response(URL, status=412), response(VIEW_ENDPOINT, status=403,
+                      body='<html><title>Denied</title>' + prompt + '</html>'))
+    with pytest.raises(MediaProbeError) as caught:
+        BilibiliAdapter().fetch_media(URL)
+    assert caught.value.code == 'verification_required'
+    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT)]
+
+
+@pytest.mark.parametrize('noise', [
+    '<script>const messages = {captcha: "验证码"};</script>',
+    '<style>.captcha-content { display:none }</style><div class="captcha-content"></div>',
+    '<script>const template="<title>安全验证</title><button>请完成安全验证</button>";</script>',
+    '<!-- <title>安全验证</title><button>请完成安全验证</button> -->',
+])
+def test_api_html_script_and_style_noise_allow_api_compatibility(transport, noise):
+    calls = transport(response(URL, status=403), response(VIEW_ENDPOINT, status=412,
+                      body='<html><title>出错啦</title>' + noise + '</html>'),
+                      view_metadata(), playurl(), subtitles())
+
+    result = BilibiliAdapter().fetch_media(URL)
+
+    assert result.metadata['metadata_request_strategy'] == 'curl'
+    assert result.request_user_agent == USER_AGENT
+    assert request_sequence(calls) == [(URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT),
+                                       (VIEW_ENDPOINT, CURL_UA), (PLAYURL_ENDPOINT, CURL_UA),
+                                       (PLAYER_V2_ENDPOINT, CURL_UA)]
+
+
 def test_view_fallback_preserves_final_page_url_and_referer_after_redirect(transport):
     target = f'https://www.bilibili.com/video/{VIDEO_ID}/?p=2&redirected=1'
     calls = transport(response(URL, status=302, headers={'Location': target}), response(target),
@@ -297,16 +454,16 @@ def test_view_fallback_preserves_final_page_url_and_referer_after_redirect(trans
 def test_b23_redirect_leaves_final_webpage_request_to_metadata_fallback(transport):
     calls = transport(response(SHORT_URL, status=302, headers={'Location': URL}),
                       response(URL, status=412), response(VIEW_ENDPOINT, status=403),
-                      video_page(), playurl(), subtitles())
+                      view_metadata(), playurl(), subtitles())
     adapter = BilibiliAdapter()
 
     result = adapter.fetch_media(adapter.normalize_link(SHORT_URL))
 
-    assert result.request_user_agent == CURL_UA
+    assert result.request_user_agent == USER_AGENT
     assert calls[0][1]['allow_redirects'] is False
     assert 'cookies' not in calls[0][1]
     assert request_sequence(calls) == [(SHORT_URL, USER_AGENT), (URL, USER_AGENT), (VIEW_ENDPOINT, USER_AGENT),
-                                       (URL, CURL_UA), (PLAYURL_ENDPOINT, CURL_UA), (PLAYER_V2_ENDPOINT, CURL_UA)]
+                                       (VIEW_ENDPOINT, CURL_UA), (PLAYURL_ENDPOINT, CURL_UA), (PLAYER_V2_ENDPOINT, CURL_UA)]
 
 
 def test_unsafe_short_link_redirect_is_rejected_without_accessing_target(transport):
@@ -320,16 +477,11 @@ def test_unsafe_short_link_redirect_is_rejected_without_accessing_target(transpo
     assert calls[0][1]['allow_redirects'] is False
 
 
-@pytest.mark.parametrize('stage', ['page', 'view'])
-def test_success_status_with_explicit_challenge_header_stops_metadata(transport, stage):
-    if stage == 'page':
-        calls = transport(response(URL, headers={'CF-Mitigated': 'challenge'}, body='<html>Please wait</html>'),
-                          view_metadata(), playurl(), subtitles())
-    else:
-        calls = transport(response(URL, status=412),
-                          response(VIEW_ENDPOINT, headers={'CF-Mitigated': 'challenge'},
-                                   payload={'code': 0, 'data': VIDEO_DATA}), playurl(), subtitles())
+def test_public_view_api_explicit_challenge_stops_metadata(transport):
+    calls = transport(response(URL, status=412),
+                      response(VIEW_ENDPOINT, headers={'CF-Mitigated': 'challenge'},
+                               payload={'code': 0, 'data': VIDEO_DATA}), playurl(), subtitles())
     with pytest.raises(MediaProbeError) as caught:
         BilibiliAdapter().fetch_media(URL)
     assert caught.value.code == 'verification_required'
-    assert len(calls) == (1 if stage == 'page' else 2)
+    assert len(calls) == 2

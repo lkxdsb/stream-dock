@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import urlparse
+from urllib.parse import SplitResult, urlsplit
 
 import requests
 from fetchers.auth_context import scoped_request
@@ -10,22 +10,70 @@ from fetchers.auth_context import scoped_request
 from fetchers.adapters.base import BasePlatformAdapter
 from fetchers.adapters.common import collect_subtitle_tracks_from_payload
 from fetchers.models import MediaFetchResult, MediaStream
+from fetchers.errors import MediaProbeError
 
-URL_PATTERN = re.compile(r"https?://[^\s]+")
+URL_PATTERN = re.compile(r"https?://[^\s]+", re.I)
+SCHEME_PATTERN = re.compile(r"^([a-z][a-z0-9+.-]*):", re.I)
+DNS_LABEL_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 SHORT_VIDEO_PATH_PATTERN = re.compile(r"^/short-video/([^/?#]+)")
 PC_SHARE_PATH_PATTERN = re.compile(r"^/f/([^/?#]+)")
-MOBILE_PHOTO_PATH_PATTERN = re.compile(r"^/fw/photo/([^/?#]+)")
+MOBILE_VIDEO_PATH_PATTERN = re.compile(r"/fw/(?:photo|long-video)/([^/?#]+)/?")
+DESKTOP_HOSTS = frozenset({"www.kuaishou.com", "kuaishou.com"})
+MOBILE_HOSTS = frozenset({"m.gifshow.com", "www.gifshow.com", "chenzhongtech.com"})
 USER_AGENT = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 )
+PHOTO_UNAVAILABLE_RESULTS = {
+    223: "获取失败，作品可能已被删除或尚未上传。",
+    226: "作品在审核中，请稍后观看。",
+    20113: "当前用户已注销，去首页看看吧。",
+}
 
 
 def extract_first_url(raw_text: str) -> str:
+    stripped = raw_text.strip()
+    scheme = SCHEME_PATTERN.match(stripped)
+    if scheme:
+        if scheme.group(1).lower() in {"http", "https"}:
+            if not URL_PATTERN.match(stripped):
+                raise ValueError("Invalid Kuaishou HTTP URL")
+        elif not stripped[scheme.end():scheme.end() + 1].isspace():
+            # A URI body touches its scheme; "Share: https://..." is prose.
+            raise ValueError("Unsupported Kuaishou URL scheme")
     match = URL_PATTERN.search(raw_text)
     if not match:
         raise ValueError("No URL found in input link text")
     return match.group(0)
+
+
+def _classify_url(candidate: str) -> tuple[SplitResult, str]:
+    """Validate one whole URL; redirect targets are never share text."""
+    if (not isinstance(candidate, str) or not candidate
+            or any(ord(char) <= 32 or ord(char) == 127 for char in candidate)
+            or "\\" in candidate):
+        raise ValueError("Invalid Kuaishou URL")
+    parsed = urlsplit(candidate)
+    host = (parsed.hostname or "").lower()
+    if (parsed.scheme.lower() not in {"http", "https"}
+            or parsed.username is not None or parsed.password is not None
+            or parsed.netloc.lower() != host or len(host) > 253
+            or not all(DNS_LABEL_PATTERN.fullmatch(label) for label in host.split("."))):
+        raise ValueError(f"Invalid Kuaishou URL authority: {candidate}")
+    if host == "v.kuaishou.com":
+        return parsed, "share"
+    if host in DESKTOP_HOSTS:
+        if SHORT_VIDEO_PATH_PATTERN.search(parsed.path):
+            return parsed, "desktop-video"
+        if PC_SHARE_PATH_PATTERN.search(parsed.path):
+            return parsed, "share"
+        raise ValueError(f"Unsupported Kuaishou page: {candidate}")
+    if host in MOBILE_HOSTS or host.endswith(".m.chenzhongtech.com"):
+        match = MOBILE_VIDEO_PATH_PATTERN.fullmatch(parsed.path)
+        if match and match.group(1) not in {".", ".."}:
+            return parsed, "mobile-video"
+        raise ValueError(f"Unsupported Kuaishou mobile page: {candidate}")
+    raise ValueError(f"Unsupported Kuaishou host: {candidate}")
 
 
 def normalize_kuaishou_bitrate(value: object) -> int | None:
@@ -41,62 +89,36 @@ def normalize_kuaishou_bitrate(value: object) -> int | None:
 
 class KuaishouAdapter(BasePlatformAdapter):
     platform_name = "kuaishou"
-    supported_hosts = ("kuaishou.com", "v.kuaishou.com", "m.gifshow.com", "chenzhongtech.com")
+    supported_hosts = ("kuaishou.com", "v.kuaishou.com", "m.gifshow.com", "www.gifshow.com", "chenzhongtech.com")
     download_user_agent = USER_AGENT
     download_referer = "https://m.gifshow.com/"
 
     def can_handle(self, raw_link: str) -> bool:
         try:
-            candidate = extract_first_url(raw_link)
+            _classify_url(extract_first_url(raw_link))
         except ValueError:
-            candidate = raw_link
-        parsed = urlparse(candidate)
-        host = parsed.netloc.lower()
-        path = parsed.path
-        if host == "v.kuaishou.com":
-            return True
-        if host in {"www.kuaishou.com", "kuaishou.com"}:
-            return bool(SHORT_VIDEO_PATH_PATTERN.search(path) or PC_SHARE_PATH_PATTERN.search(path))
-        if host in {"m.gifshow.com", "chenzhongtech.com"}:
-            return bool(MOBILE_PHOTO_PATH_PATTERN.search(path))
-        return False
+            return False
+        return True
 
     def normalize_link(self, raw_link: str) -> str:
         candidate = extract_first_url(raw_link).strip()
-        parsed = urlparse(candidate)
-        host = parsed.netloc.lower()
-        path = parsed.path
-        query = f"?{parsed.query}" if parsed.query else ""
-
-        if host in {"www.kuaishou.com", "kuaishou.com"}:
-            match = SHORT_VIDEO_PATH_PATTERN.search(path)
-            if not match and PC_SHARE_PATH_PATTERN.search(path):
-                response = scoped_request('get',
-                    candidate,
-                    headers={"User-Agent": USER_AGENT},
-                    timeout=30,
-                )
-                response.raise_for_status()
-                return self.normalize_link(response.url)
-            if not match:
-                raise ValueError(f"Unsupported Kuaishou page: {candidate}")
-            return f"https://m.gifshow.com/fw/photo/{match.group(1)}{query}"
-
-        if host in {"m.gifshow.com", "chenzhongtech.com"}:
-            if not MOBILE_PHOTO_PATH_PATTERN.search(path):
-                raise ValueError(f"Unsupported Kuaishou mobile page: {candidate}")
-            return candidate
-
-        if host == "v.kuaishou.com":
+        parsed, kind = _classify_url(candidate)
+        if kind == "share":
             response = scoped_request('get',
                 candidate,
                 headers={"User-Agent": USER_AGENT},
                 timeout=30,
             )
             response.raise_for_status()
-            return self.normalize_link(response.url)
-
-        raise ValueError(f"Unsupported Kuaishou host: {candidate}")
+            candidate = response.url
+            parsed, kind = _classify_url(candidate)
+            if kind == "share":
+                raise ValueError(f"Unresolved Kuaishou share URL: {candidate}")
+        if kind == "desktop-video":
+            match = SHORT_VIDEO_PATH_PATTERN.search(parsed.path)
+            query = f"?{parsed.query}" if parsed.query else ""
+            return f"https://m.gifshow.com/fw/photo/{match.group(1)}{query}"
+        return candidate
 
     def fetch_media(self, normalized_link: str) -> MediaFetchResult:
         response = scoped_request('get',
@@ -186,6 +208,23 @@ class KuaishouAdapter(BasePlatformAdapter):
         for value in state.values():
             if isinstance(value, dict) and isinstance(value.get("photo"), dict):
                 return value["photo"]
+        # INIT_STATE cache keys in the archived mobile page shift every character
+        # by one. Inspect only the observed photo-detail endpoint, never unrelated
+        # user/share errors. A usable photo above always takes precedence.
+        for key, value in state.items():
+            if not isinstance(key, str) or not isinstance(value, dict):
+                continue
+            decoded_key = ''.join(chr(ord(char) - 1) if ord(char) else char for char in key)
+            if decoded_key.split('?', 1)[0] != 'string-/rest/wd/ugH5App/photo/simple/info':
+                continue
+            result = value.get('result')
+            if isinstance(result, int) and result in PHOTO_UNAVAILABLE_RESULTS:
+                raise MediaProbeError(
+                    'content_unavailable', 'metadata',
+                    f'快手返回 {result}：{PHOTO_UNAVAILABLE_RESULTS[result]}',
+                    platform=self.platform_name,
+                    causes=[f'metadata: photo/simple/info result={result}; no usable photo'],
+                )
         raise RuntimeError("Failed to extract Kuaishou photo payload")
 
     def _extract_preferred_representation(self, photo: dict[str, object]) -> dict[str, object]:

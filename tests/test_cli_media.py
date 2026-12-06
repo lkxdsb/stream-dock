@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import importlib
@@ -143,6 +144,45 @@ def test_auto_download_publishes_validated_original_media(local_media, tmp_path,
         assert any(path.is_dir() for path in paths)
     else:
         assert item['selectedStreams']['audio']['id'].startswith('sid:')
+
+
+@pytest.mark.parametrize('options', [[], ['--quality', '64p', '--format', 'mp4']])
+def test_video_shortcut_downloads_default_and_accepts_explicit_quality(local_media, tmp_path, monkeypatch, capsys, options):
+    from streamdock.cli import main
+    media_module(monkeypatch, LocalAdapter(local_media))
+    assert main([local_media + '/video', *options, '-o', str(tmp_path / 'out'), '--json']) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['command'] == 'media.download'
+    item = payload['results'][0]
+    assert item['selectedStreams']['video']['quality'] == '64p'
+    assert item['validation']['hasVideo'] and item['validation']['hasAudio']
+    assert item['validation']['valid'] is True
+    assert any(Path(output['path']).suffix == '.mp4' and Path(output['path']).is_file()
+               for output in item['outputs'])
+
+
+@pytest.mark.parametrize('with_audio', [False, True])
+def test_human_download_describes_embedded_audio_from_validated_output(local_media, tmp_path, monkeypatch, capsys, with_audio):
+    from streamdock.cli import main
+
+    if with_audio:
+        source = tmp_path / 'source'
+        muxed = source / 'muxed.mp4'
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(source / 'video.mp4'),
+                        '-i', str(source / 'audio.m4a'), '-c', 'copy', str(muxed)], check=True)
+        muxed.replace(source / 'video.mp4')
+
+    class EmbeddedAdapter(LocalAdapter):
+        def fetch_media(self, value):
+            fetched = super().fetch_media(value)
+            return replace(fetched, audio_streams=[], preferred_audio=None)
+
+    media_module(monkeypatch, EmbeddedAdapter(local_media))
+    assert main([local_media + '/video', '-o', str(tmp_path / 'out'), '--quiet']) == 0
+    out, _err = capsys.readouterr()
+    assert '实际选中 audio' not in out
+    assert ('音频来自选中视频流' in out) is with_audio
+    assert list((tmp_path / 'out').glob('*.mp4'))
 
 
 def test_native_assets_report_failures_without_losing_media(local_media, tmp_path, monkeypatch):
@@ -332,11 +372,11 @@ def test_images_are_checkpointed_before_completion_notification(local_media, tmp
     assert len(completed[0]['assets']['images']) == 1
 
 
-def _local_spawn_media_worker(input_value, action, options, staging_dir, *, progress):
+def _local_spawn_media_worker(input_value, action, options, staging_dir, scratch_dir=None, *, progress):
     from fetchers import pipeline
     from streamdock.media import _media_worker
     pipeline.detect_platform_adapter = lambda value: LocalAdapter(input_value.rsplit('/', 1)[0])
-    return _media_worker(input_value, action, options, staging_dir, progress=progress)
+    return _media_worker(input_value, action, options, staging_dir, scratch_dir, progress=progress)
 
 
 def test_real_spawn_cancellation_keeps_committed_media(local_media, tmp_path, monkeypatch):

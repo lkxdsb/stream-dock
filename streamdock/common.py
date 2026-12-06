@@ -35,14 +35,20 @@ def make_envelope(command, results, **extra):
 
 
 def classify_exception(exc, stage='execute'):
+    from error_catalog import _last_error_line, classify_probe_exception
     if isinstance(exc, CommandError):
-        return {'code': exc.code, 'message': str(exc), 'stage': exc.stage, 'retryable': False}
+        return {'code': exc.code, 'message': _last_error_line(str(exc), '操作失败'),
+                'stage': exc.stage, 'retryable': False}
     if isinstance(exc, TimeoutError):
-        return {'code': 'operation_timeout', 'message': str(exc), 'stage': stage, 'retryable': True}
-    from error_catalog import classify_probe_exception
+        return {'code': 'operation_timeout', 'message': _last_error_line(str(exc), '操作超时'),
+                'stage': stage, 'retryable': True}
     info = classify_probe_exception(exc)
-    return {'code': info['code'], 'message': info['message'], 'stage': info.get('stage', stage),
-            'retryable': info.get('retryable', False)}
+    result = {'code': info['code'], 'message': info['message'], 'stage': info.get('stage', stage),
+              'retryable': info.get('retryable', False)}
+    for field in ('causes', 'retryAfter'):
+        if field in info:
+            result[field] = info[field]
+    return result
 
 
 def collect_inputs(values, input_file, *, paths=False):

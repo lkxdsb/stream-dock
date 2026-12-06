@@ -110,16 +110,16 @@ def _dependencies(capability: 'ConversionCapability') -> list[str]:
     if category == '矢量图文档':
         return ['cairosvg', 'pillow' if target == 'jpg' else 'python']
     if category == '电子书':
-        return ['ebooklib']
+        return ['ebooklib', 'reportlab'] if target == 'pdf' else ['ebooklib']
     if category == '压缩包':
         values = ['python-archive']
-        if source in {'7z', 'rar'}:
-            values.append('libarchive')
         if source == 'rar':
-            values.append('rarfile')
+            values.append('rar-extractor')
+        elif source == '7z':
+            values.append('libarchive')
         return values
     if category == 'Office 基础':
-        if source == 'docx' and target in {'txt', 'html', 'md', 'rtf'}:
+        if source == 'docx' and target in {'txt', 'html', 'md'}:
             return ['python-docx']
         return ['libreoffice']
     if category == '数据表格':
@@ -178,6 +178,7 @@ def capability_contract(capability: 'ConversionCapability') -> dict[str, Any]:
         constraints.append('safe-member-paths-and-expansion-limits')
     return {
         'dependencies': _dependencies(capability),
+        **({'optionalDependencies': ['rarfile']} if source == 'rar' and capability.level.value != 'vendor' else {}),
         'inputConstraints': constraints,
         'outputShape': output_shape,
         'preserves': preserves,

@@ -4,7 +4,6 @@ import os
 import json
 import re
 import sys
-import time
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,8 +13,9 @@ from urllib.parse import urlparse
 import requests
 from fetchers.auth_context import scoped_request
 from fetchers.errors import MediaProbeError
+from fetchers.ytdlp_runtime import run_ytdlp
 
-from runtime_checks import augmented_path, network_subprocess_environment, resolve_tool_path
+from runtime_checks import network_subprocess_environment, resolve_tool_path
 
 HLS_DOWNLOAD_TIMEOUT_SECONDS = int(os.getenv('STREAMDOCK_HLS_DOWNLOAD_TIMEOUT_SECONDS', str(20 * 60)))
 YTDLP_DOWNLOAD_TIMEOUT_SECONDS = int(os.getenv('STREAMDOCK_YTDLP_DOWNLOAD_TIMEOUT_SECONDS', str(20 * 60)))
@@ -121,34 +121,17 @@ def download_with_ytdlp(
         "best[ext=mp4]/best",
         "--merge-output-format",
         "mp4",
+        "--max-filesize",
+        str(MAX_REMOTE_DOWNLOAD_BYTES),
         "-o",
         str(destination),
         source_url,
     ])
-    last_error = ""
-    for attempt in range(3):
-        try:
-            child_env = network_subprocess_environment()
-            child_env["PATH"] = augmented_path(child_env.get("PATH"))
-            subprocess.run(
-                command,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=YTDLP_DOWNLOAD_TIMEOUT_SECONDS,
-                env=child_env,
-            )
-            break
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f'yt-dlp 下载超时，已停止任务（{YTDLP_DOWNLOAD_TIMEOUT_SECONDS} 秒）') from exc
-        except subprocess.CalledProcessError as exc:
-            last_error = (exc.stderr or "").strip()
-            if attempt < 2:
-                time.sleep(2)
-                continue
-            tail = "\n".join(last_error.splitlines()[-8:])
-            raise RuntimeError(f"yt-dlp 下载失败：{tail or exc}") from exc
+    run_ytdlp(command, phase='download', timeout=YTDLP_DOWNLOAD_TIMEOUT_SECONDS, capture_stdout=True)
+    if not destination.is_file() or destination.stat().st_size == 0:
+        raise MediaProbeError('download_failed', 'download', 'yt-dlp 未生成非空下载文件')
+    # --max-filesize can skip known-size files; it is not a streaming hard cap.
+    _check_size(destination.stat().st_size)
     if progress_callback:
         progress_callback(100)
     return destination
@@ -204,7 +187,8 @@ def download_hls_media(
 
 def _check_size(size: int) -> None:
     if size > MAX_REMOTE_DOWNLOAD_BYTES:
-        raise RuntimeError(f'远程文件超过下载上限 {MAX_REMOTE_DOWNLOAD_BYTES} 字节')
+        raise MediaProbeError('download_size_exceeded', 'download_budget',
+                              f'远程文件超过下载上限 {MAX_REMOTE_DOWNLOAD_BYTES} 字节')
 
 
 def _transport_failure(exc: requests.RequestException) -> _TransferFailure:
@@ -362,17 +346,21 @@ def _copy_http_response(
 
     declared = _response_length(response)
     representation = None
-    if response.status_code == 206:
+    if response.status_code == 206 or 'Content-Range' in response.headers:
+        if response.status_code == 200 and start:
+            raise _TransferFailure('unexpected full response to range request')
         if media_type == 'multipart/byteranges':
             raise _TransferFailure('unexpected multipart range response')
-        remaining, representation = _range_representation(response, start, end)
+        # Some CDNs label an entire 200 body with a range; require the complete object.
+        requested_end = end if response.status_code == 206 else None
+        remaining, representation = _range_representation(response, start, requested_end)
         if previous is not None and representation != previous:
             raise _TransferFailure('range representation changed')
         if declared is not None and declared != remaining:
             raise _TransferFailure('Content-Length does not match Content-Range')
         total = representation.size
     else:
-        if (start and end is not None) or 'Content-Range' in response.headers:
+        if start and end is not None:
             raise _TransferFailure('unexpected full response to range request')
         start = 0
         remaining = total = declared if declared is not None else expected_size

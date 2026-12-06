@@ -1,7 +1,7 @@
 """Synchronous CLI adaptation of the shared media pipeline."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import json
 import math
@@ -102,9 +102,9 @@ def _temporary_root(directory):
                 os.environ[name] = value
 
 
-def _media_worker(input_value, action, options, staging_dir, *, progress):
+def _media_worker(input_value, action, options, staging_dir, scratch_dir=None, *, progress):
     from fetchers import pipeline
-    from fetchers.auth_context import AuthProfile, parse_cookie_file, use_auth
+    from fetchers.auth_context import PLATFORM_DOMAINS, AuthProfile, parse_cookie_file, use_auth
     from fetchers.link_normalization import normalize_share_url
     from fetchers.models import ExportRequest
     def report(value, stage):
@@ -114,13 +114,18 @@ def _media_worker(input_value, action, options, staging_dir, *, progress):
     adapter = pipeline.detect_platform_adapter(raw_link)
     profile = None
     if options.get('cookies') is not None:
+        if adapter.platform_name not in PLATFORM_DOMAINS:
+            supported = '、'.join(PLATFORM_DOMAINS)
+            raise CommandError('unsupported_cookie_platform',
+                               f'平台 {adapter.platform_name} 暂不支持 --cookies-file。支持的平台：{supported}。',
+                               exit_code=1, stage='auth')
         try:
             cookie, scopes = parse_cookie_file(adapter.platform_name, options['cookies'], with_scopes=True)
         except ValueError as exc:
             raise CommandError('invalid_cookie_file', str(exc), exit_code=1, stage='auth') from exc
         profile = AuthProfile(adapter.platform_name, 'cli', 1, cookie,
                               datetime.now(timezone.utc).isoformat(), cookie_scopes=tuple(scopes))
-    with _temporary_root(staging_dir), use_auth(profile):
+    with _temporary_root(scratch_dir or staging_dir), use_auth(profile):
         report(8, '正在识别平台资源')
         fetched = pipeline.probe_media(raw_link, adapter=adapter)
         report(15, '资源识别完成')
@@ -281,14 +286,23 @@ def run(args):
             if action == 'download':
                 from fetchers.pipeline import ensure_output_dir
                 staging_parent = ensure_output_dir(args.output)
-            with tempfile.TemporaryDirectory(prefix='.streamdock-media-', dir=staging_parent) as staging_dir:
+            with ExitStack() as temporary:
+                staging_dir = temporary.enter_context(tempfile.TemporaryDirectory(
+                    prefix='.streamdock-media-', dir=staging_parent))
+                # Chromium creates a Unix socket under TMPDIR. Keep engine
+                # scratch paths short even when the chosen output is deep.
+                # Both directories belong to the parent and survive until the
+                # worker process tree has stopped, including cancellation.
+                scratch_parent = '/tmp' if os.name == 'posix' and Path('/tmp').is_dir() else None
+                scratch_dir = temporary.enter_context(tempfile.TemporaryDirectory(
+                    prefix='sd-', dir=scratch_parent))
                 try:
                     def progress(data):
                         if not args.quiet:
                             value, stage = data.get('percent'), data.get('stage', '')
                             prefix = '' if value is None else f'{value:g}% '
                             print(prefix + str(stage), file=sys.stderr)
-                    data = run_worker(_media_worker, (input_value, action, options, staging_dir),
+                    data = run_worker(_media_worker, (input_value, action, options, staging_dir, scratch_dir),
                                       timeout_seconds=timeout, on_progress=progress)
                     if action == 'download':
                         data = _publish(data, staging_dir, args.output)

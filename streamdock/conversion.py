@@ -13,15 +13,15 @@ from uuid import uuid4
 
 from converters.batch import BatchInput, collapse_split_archive_inputs
 from converters.executor import convert_file_with_timeout
-from converters.pipeline import IMAGE_FORMATS, build_output_path
+from converters.pipeline import IMAGE_FORMATS, MEDIA_FORMATS, build_output_path
 from converters.registry import (
     find_capability, infer_input_format, list_capabilities, normalize_format,
     targets_for_source,
 )
 from converters.sniff import validate_declared_format
-from runtime_checks import cleanup_partial, partial_output_path, prepare_output_directory
+from runtime_checks import _ffprobe, cleanup_partial, partial_output_path, prepare_output_directory
 
-from .capabilities import capability_info
+from .capabilities import capability_info, dependency_status
 from .common import CommandError, classify_exception, collect_inputs, make_envelope, make_result
 from .publication import defer_sigint, publish_no_replace
 
@@ -109,7 +109,7 @@ def _expand_inputs(values, args, output_dir):
     return result
 
 
-def _preflight(item, source_format):
+def _preflight(item, source_format, args):
     override = normalize_format(source_format) if source_format else None
     item.source = override or ('folder' if item.path.is_dir() else infer_input_format(item.path.name))
     if item.error:
@@ -117,6 +117,9 @@ def _preflight(item, source_format):
     missing_members = [member for member in item.members if not Path(member).is_file()]
     if missing_members:
         item.error = _error('invalid_input', '分卷 RAR 成员不存在或不是文件 ' + '、'.join(missing_members))
+        return
+    if item.source == 'rar' and len(item.members) > 1 and dependency_status('rarfile')['status'] != 'ok':
+        item.error = _error('missing_dependency', '分卷 RAR 需要 rarfile 及兼容的解压引擎；libarchive 回退不支持此输入', 'route')
         return
     if not item.path.exists() or not (item.path.is_file() or item.path.is_dir()):
         item.error = _error('invalid_input', f'输入路径不存在或不是普通文件 {item.path}')
@@ -133,6 +136,19 @@ def _preflight(item, source_format):
                                     f'输入内容与声明格式 {item.source} 不匹配（检测为 {detected}），请检查文件或使用 --from FORMAT')
         except Exception as exc:
             item.error = _error('invalid_input', exc)
+    if (not item.error and item.source in MEDIA_FORMATS
+            and (getattr(args, 'audio_bitrate', None) is not None
+                 or (getattr(args, 'audio_sample_rate', None) or 0) > 0)):
+        if dependency_status('ffprobe')['status'] != 'ok':
+            item.error = _error('missing_dependency', '检查显式音频参数需要 ffprobe', 'route')
+            return
+        try:
+            media = _ffprobe(item.path)
+        except Exception as exc:
+            item.error = _error('invalid_input', f'无法检查输入音轨：{exc}')
+        else:
+            if not any(stream.get('codec_type') == 'audio' for stream in media.get('streams', [])):
+                item.error = _error('incompatible_options', '输入媒体没有音轨，无法使用 --audio-bitrate 或 --audio-sample-rate', 'route')
 
 
 def _options_error(args, source, target):
@@ -140,12 +156,25 @@ def _options_error(args, source, target):
         return '--image-quality 仅适用于图片转换'
     if getattr(args, 'audio_bitrate', None) is not None and target not in {'mp3', 'm4a', 'aac', 'mp4', 'webm'}:
         return '--audio-bitrate 不适用于此转换路径'
-    if getattr(args, 'audio_sample_rate', None) is not None and target not in {'mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus'}:
-        return '--audio-sample-rate 仅适用于音频输出'
-    if any(getattr(args, key, None) is not None for key in ('video_max_width', 'video_fps', 'video_crf')) and target not in {'mp4', 'webm'}:
+    if getattr(args, 'audio_sample_rate', None) is not None and target not in {'mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus', 'mp4', 'webm'}:
+        return '--audio-sample-rate 仅适用于音频或 MP4/WEBM 视频输出'
+    if any(getattr(args, key, None) is not None for key in ('video_max_width', 'video_fps', 'video_crf', 'video_bitrate', 'hardware_acceleration')) and target not in {'mp4', 'webm'}:
         return '视频选项仅适用于 MP4 或 WEBM 视频输出'
+    if getattr(args, 'hardware_acceleration', None) == 'videotoolbox' and target != 'mp4':
+        return '--hardware-acceleration videotoolbox 仅适用于 MP4 视频输出'
+    if target == 'mp4' and getattr(args, 'video_crf', None) is not None:
+        if getattr(args, 'hardware_acceleration', None) == 'videotoolbox':
+            return '--video-crf 不适用于 VideoToolbox 编码，请使用 --video-bitrate'
+        if (getattr(args, 'video_bitrate', None) or 0) > 0:
+            return 'MP4 输出不能同时使用正数 --video-bitrate 和 --video-crf，请选择一种质量控制方式'
+    if getattr(args, 'hardware_acceleration', None) == 'videotoolbox':
+        hardware = dependency_status('videotoolbox')
+        if hardware['status'] != 'ok':
+            return hardware['detail']
     if getattr(args, 'password_file', None) and source not in {'zip', 'rar'}:
         return '--password-file 仅适用于 ZIP 或 RAR 输入'
+    if getattr(args, 'password_file', None) and source == 'rar' and dependency_status('rarfile')['status'] != 'ok':
+        return 'RAR 密码选项需要 rarfile；libarchive 回退不支持加密 RAR'
     return None
 
 
@@ -364,7 +393,8 @@ def _convert_one(item, args, target, output_dir, archive_options, protected_path
     media_options = {output_key: getattr(args, key) for key, output_key in (
         ('audio_bitrate', 'audioBitrateKbps'), ('audio_sample_rate', 'audioSampleRate'),
         ('video_max_width', 'videoMaxWidth'), ('video_fps', 'videoFrameRate'),
-        ('video_crf', 'videoCrf')) if getattr(args, key, None) is not None}
+        ('video_crf', 'videoCrf'), ('video_bitrate', 'videoBitrateKbps'),
+        ('hardware_acceleration', 'hardwareAcceleration')) if getattr(args, key, None) is not None}
     if not getattr(args, 'quiet', False):
         print(f'正在转换 {item.path.name} {item.source.upper()} → {target.upper()} ...', file=sys.stderr)
     # The parent owns this directory, so hard termination of the converter
@@ -406,7 +436,8 @@ def _convert_one(item, args, target, output_dir, archive_options, protected_path
         cancellation_error = {'error': _error('cancelled', '用户取消操作', 'execute')} if interrupted else {}
         return item.result('cancelled' if interrupted else 'success', target,
                            outputs=[{'path': str(destination), 'kind': 'directory' if produced.is_dir() else 'file'}],
-                           validation=result.validation, logs=result.logs, **cancellation_error)
+                           engine=info['engine'], validation=result.validation, logs=result.logs,
+                           vendorRecommendations=result.vendor_recommendations, **cancellation_error)
 
 
 def run(args):
@@ -421,7 +452,7 @@ def run(args):
     protected_paths.extend(Path(member) for item in items for member in item.members)
     reserved = set()
     for item in items:
-        _preflight(item, getattr(args, 'source_format', None))
+        _preflight(item, getattr(args, 'source_format', None), args)
     results = []
     try:
         if target is None:

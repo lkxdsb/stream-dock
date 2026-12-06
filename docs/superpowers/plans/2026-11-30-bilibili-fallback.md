@@ -1,5 +1,7 @@
 # Bilibili automatic fallback implementation plan
 
+> **2026-12-01 follow-up:** Corporate-server feedback exposed compatibility gaps in this original implementation. The updated stage-specific UA and page/public-API policies below supersede the original assumption that the successful metadata UA should be reused for CDN traffic. Earlier Cloud success is not company-server acceptance.
+
 > **For agentic workers:** Use test-driven-development; independent file owners may work concurrently. Preserve the existing CLI work in this checkout.
 
 **Goal:** Recover eligible Bilibili metadata and CDN failures automatically without publishing incomplete media.
@@ -83,3 +85,13 @@ Final source: **713 passed, 2 existing Channels failures, 2 dependency deprecati
 All six review findings were fixed with failing regressions before the correction: explicit CDN challenges, ambiguous full-response completeness, JSON login/verification denials, success-status challenge headers, redirected Referer propagation, and diagnostic provider-size mismatch. Added defensive coverage for malformed JSON error-code types. Legacy Bilibili response fixtures now include real response status/header fields; no production code was weakened to accommodate incomplete mocks. No review finding remains open. The first reviewer stopped before a complete report due to a service usage limit; a second independent reviewer completed review and its four reported findings were corrected.
 
 Final server-mode Web subprocess verification passed after the corrections: 85,900,094-byte MP4, 852×480 H.264/AAC, 1,234.475 seconds, SHA-256 `5f44490861c343f9dddb42247d6b6f4ad814d11385f926b88f2d3b223a3fedfd`. It is byte-identical to the previously fully decoded CLI output. Corporate-server networking and logged-in HD delivery still require validation there. Verification was completed in the working tree before publication; subsequent commit and push state is recorded in Git history.
+
+
+## 2026-12-01 corporate-server follow-up
+
+- Metadata and media UA are separate. Curl metadata must not force curl CDN traffic; playback/subtitle API retain metadata profile, while sampling/export uses browser UA plus the resolved work Referer.
+- Page verification can consult the independent public view API by default. API-side verification/auth/entitlement/rate denials remain terminal; compatibility profile switching stays bounded, and 429 is not blindly retried.
+- Visible HTML auth/permission/rate denials are preserved and take priority over verification template text. Tests cover defaults directly; no autouse disable switch hides new behavior.
+- HTTP200 with Content-Range is accepted only as an exact whole object beginning at0, with all existing size/encoding/access checks. HTTP206 interval validation remains strict.
+- Root focused verification:133 passed, two existing dependency warnings. Real default/no-cookie and forced-curl-metadata downloads of BV1Ci1Az5EsP each produced85900094bytes (81.9MiB), 1234.475s852x480H264+AAC, identical SHA256. Full FFmpeg decode exit0,36996frames, non-silent AAC. HTTP traces confirm curl metadata/browser CDN separation. Evidence:/workspace/streamdock-live-20261201-bili/REPORT.md.
+- This Cloud run did not observe the company node's HTTP200 Content-Range response; local real-HTTP regression covers that representation. Company-server acceptance remains pending an actual deployment and file verification there. The original server page headers could not be obtained.

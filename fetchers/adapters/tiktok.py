@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 from typing import Any
 from urllib.parse import urlparse
 
@@ -19,7 +18,9 @@ from fetchers.adapters.common import (
     host_matches,
 )
 from fetchers.downloader import resolve_ytdlp_command
+from fetchers.errors import MediaProbeError
 from fetchers.models import MediaFetchResult, MediaStream, SubtitleTrack
+from fetchers.ytdlp_runtime import run_ytdlp
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -59,9 +60,21 @@ class TiktokAdapter(BasePlatformAdapter):
             response.raise_for_status()
             payload = json.loads(extract_script_json_by_id(response.text, "__NEXT_DATA__"))
             return self._build_structured_result(normalized_link, response.url, payload)
+        except MediaProbeError:
+            raise
         except Exception:
             try:
                 return self._build_ytdlp_result(normalized_link)
+            except MediaProbeError as exc:
+                if exc.code != 'parser_failed':
+                    raise
+                try:
+                    capture = self._capture_with_retries(normalized_link)
+                except MediaProbeError as browser_error:
+                    previous_causes = exc.causes or [f'{exc.stage}/{exc.code}: metadata extraction had no usable video']
+                    browser_error.causes = (previous_causes + browser_error.causes)[:6]
+                    raise
+                return self._build_fallback_result(normalized_link, capture)
             except Exception:
                 capture = self._capture_with_retries(normalized_link)
                 return self._build_fallback_result(normalized_link, capture)
@@ -73,6 +86,8 @@ class TiktokAdapter(BasePlatformAdapter):
         payload: dict[str, Any],
     ) -> MediaFetchResult:
         item = ((((payload.get("props") or {}).get("pageProps") or {}).get("itemInfo") or {}).get("itemStruct") or {})
+        if item.get('id') is not None and str(item['id']) != self._extract_video_id(normalized_link):
+            raise MediaProbeError('resource_unverified', 'metadata', 'TikTok 页面返回的作品 ID 与目标不符')
         video = item.get("video") or {}
         music = item.get("music") or {}
 
@@ -117,6 +132,9 @@ class TiktokAdapter(BasePlatformAdapter):
         )
 
     def _build_fallback_result(self, normalized_link: str, capture: dict[str, Any]) -> MediaFetchResult:
+        final_id = self._extract_video_id(capture.get('final_url') or normalized_link)
+        if final_id is not None and final_id != self._extract_video_id(normalized_link):
+            raise MediaProbeError('resource_unverified', 'browser_capture', 'TikTok 浏览器页面的作品 ID 与目标不符')
         video_streams = [MediaStream(url=capture["video_url"], stream_type="video", container="mp4")]
         audio_streams = (
             [MediaStream(url=capture["audio_url"], stream_type="audio", container="m4a")]
@@ -149,21 +167,44 @@ class TiktokAdapter(BasePlatformAdapter):
 
 
     def _extract_ytdlp_info(self, normalized_link: str) -> dict[str, Any]:
+        completed = run_ytdlp(
+            [*resolve_ytdlp_command(), '--skip-download', '--dump-json', normalized_link],
+            phase='metadata', capture_stdout=True,
+            timeout=int(os.getenv('STREAMDOCK_YTDLP_METADATA_TIMEOUT', '25')),
+        )
         try:
-            completed = subprocess.run(
-                [*resolve_ytdlp_command(), '--skip-download', '--dump-json', normalized_link],
-                text=True,
-                capture_output=True,
-                timeout=int(os.getenv('STREAMDOCK_YTDLP_METADATA_TIMEOUT', '25')),
-            )
-        except Exception:
-            return {}
-        if completed.returncode != 0 or not completed.stdout.strip():
-            return {}
-        try:
-            return json.loads(completed.stdout)
-        except json.JSONDecodeError:
-            return {}
+            info = json.loads(completed.stdout or '')
+        except (TypeError, json.JSONDecodeError):
+            raise MediaProbeError('parser_failed', 'metadata', 'yt-dlp 未返回有效媒体 JSON') from None
+        self._validate_ytdlp_info(normalized_link, info)
+        return info
+
+    def _validate_ytdlp_info(self, normalized_link: str, info: Any) -> None:
+        if not isinstance(info, dict) or not info or info.get('_type') not in (None, 'video') or 'entries' in info:
+            raise MediaProbeError('parser_failed', 'metadata', 'yt-dlp 未返回目标视频对象')
+        requested_id = self._extract_video_id(normalized_link)
+        if not requested_id or str(info.get('id') or '') != requested_id:
+            raise MediaProbeError('resource_unverified', 'metadata', 'yt-dlp 返回的作品 ID 缺失或与目标不符')
+        candidates = [info]
+        for field in ('formats', 'requested_formats'):
+            if isinstance(info.get(field), list):
+                candidates.extend(info[field])
+        webpage_urls = {value for value in (normalized_link, info.get('webpage_url'), info.get('original_url'))
+                        if isinstance(value, str)}
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            url = candidate.get('url')
+            codec = candidate.get('vcodec')
+            if not isinstance(url, str) or not isinstance(codec, str) or codec.strip().lower() in ('', 'none'):
+                continue
+            try:
+                parsed = urlparse(url)
+            except ValueError:
+                continue
+            if parsed.scheme in ('http', 'https') and parsed.netloc and url not in webpage_urls:
+                return
+        raise MediaProbeError('parser_failed', 'metadata', 'yt-dlp 未返回可用 HTTP(S) 视频格式')
 
     def _subtitle_tracks_from_ytdlp_info(self, info: dict[str, Any]) -> list[SubtitleTrack]:
         tracks: list[SubtitleTrack] = []
@@ -193,6 +234,7 @@ class TiktokAdapter(BasePlatformAdapter):
     def _build_ytdlp_result(self, normalized_link: str) -> MediaFetchResult:
         video_id = self._extract_video_id(normalized_link)
         info = self._extract_ytdlp_info(normalized_link)
+        self._validate_ytdlp_info(normalized_link, info)
         title = str(info.get('title') or info.get('description') or f"tiktok_{video_id or 'video'}").strip()
         return MediaFetchResult(
             platform=self.platform_name,
@@ -221,7 +263,7 @@ class TiktokAdapter(BasePlatformAdapter):
             subtitle_tracks=self._subtitle_tracks_from_ytdlp_info(info),
             metadata={
                 "resolve_method": "yt-dlp",
-                "raw_platform_id": video_id,
+                "raw_platform_id": str(info['id']),
                 "description": info.get('description'),
             },
         )
@@ -231,6 +273,8 @@ class TiktokAdapter(BasePlatformAdapter):
         for wait_ms in (10_000, 18_000, 26_000):
             try:
                 return capture_media_with_browser(normalized_link, user_agent=USER_AGENT, wait_ms=wait_ms)
+            except MediaProbeError:
+                raise
             except Exception as exc:
                 last_error = exc
         raise RuntimeError(f"TikTok 页面未捕获到目标视频流：{last_error}")

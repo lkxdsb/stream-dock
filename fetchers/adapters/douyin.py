@@ -95,8 +95,16 @@ def resolve_share_link(url: str) -> str:
 
 
 def extract_aweme_id(url: str) -> str | None:
-    match = AWEME_ID_PATTERN.search(url)
-    return match.group(1) if match else None
+    parsed = urlparse(url)
+    match = AWEME_ID_PATTERN.search(parsed.path)
+    if match:
+        return match.group(1)
+    query = parse_qs(parsed.query)
+    for key in ('modal_id', 'aweme_id'):
+        for value in query.get(key) or []:
+            if re.fullmatch(r'\d+', value):
+                return value
+    return None
 
 
 def first_url(urls: Any) -> str | None:
@@ -155,6 +163,7 @@ def fetch_share_page_detail(link: str) -> dict[str, Any]:
                 allow_redirects=True,
             )
             response.raise_for_status()
+            expected_id = aweme_id or extract_aweme_id(str(getattr(response, 'url', '') or url))
             raw_json = extract_router_data_json(response.text)
             data = json.loads(raw_json)
             loader = data.get("loaderData") or {}
@@ -162,9 +171,11 @@ def fetch_share_page_detail(link: str) -> dict[str, Any]:
                 page_data = loader.get(page_key) or {}
                 info = page_data.get("videoInfoRes") or {}
                 items = info.get("item_list") or []
-                detail = next((item for item in items if isinstance(item, dict)), None)
+                detail = next((item for item in items if isinstance(item, dict)
+                               and expected_id and str(item.get('aweme_id')) == expected_id), None)
                 if detail:
                     return detail
+            raise RuntimeError('分享页未提供作品媒体详情或播放地址')
         except Exception as exc:
             last_error = exc
             if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code in {401, 403, 412, 429}:
@@ -175,6 +186,11 @@ def fetch_share_page_detail(link: str) -> dict[str, Any]:
 
 def capture_from_share_page(link: str) -> dict[str, Any]:
     detail = fetch_share_page_detail(link)
+    return capture_from_aweme_detail(detail, link)
+
+
+def capture_from_aweme_detail(detail: dict[str, Any], link: str) -> dict[str, Any]:
+    """Use the media URLs of one identified work, not unrelated page traffic."""
     images = detail.get("images") or []
     author = detail.get("author") or {}
     if images:
@@ -187,6 +203,7 @@ def capture_from_share_page(link: str) -> dict[str, Any]:
             "video_url": None,
             "audio_url": None,
             "aweme_detail": detail,
+            "structured_detail": True,
             "cover_url": first_url((cover or {}).get("url_list")),
             "author": author.get("nickname") if isinstance(author, dict) else None,
         }
@@ -209,6 +226,7 @@ def capture_from_share_page(link: str) -> dict[str, Any]:
         "video_url": video_url,
         "audio_url": None,
         "aweme_detail": detail,
+        "structured_detail": True,
         "cover_url": first_url(cover.get("url_list")),
         "author": author.get("nickname") if isinstance(author, dict) else None,
     }
@@ -294,7 +312,7 @@ def enrich_capture_if_missing_audio(
     # where audio is already muxed into the video. Do not open a PC browser only
     # to look for a separated audio request; that path is currently the source
     # of long "quality recognition" waits on Douyin pages.
-    if strategy == "share-page":
+    if strategy == "share-page" or capture.get('structured_detail'):
         return capture, strategy
 
     retry_candidates: list[tuple[str, Any]] = []
@@ -316,33 +334,33 @@ def enrich_capture_if_missing_audio(
 
 
 def _capture_media_from_context(context: BrowserContext, link: str, wait_ms: int = 10_000) -> dict[str, Any]:
-    candidate_video_url: str | None = None
-    candidate_audio_url: str | None = None
     aweme_detail: dict[str, Any] | None = None
+    expected_id = extract_aweme_id(link)
     page = context.new_page()
-
-    def on_request(req: Any) -> None:
-        nonlocal candidate_video_url, candidate_audio_url
-        url = req.url
-        media_kind = classify_media_url(url)
-        if media_kind == "video":
-            candidate_video_url = url
-        elif media_kind == "audio":
-            candidate_audio_url = url
 
     def on_response(resp: Any) -> None:
         nonlocal aweme_detail
-        if "/aweme/v1/web/aweme/detail/" not in resp.url:
+        if not any(part in resp.url for part in ('/aweme/v1/', '/web/api/v2/aweme/')):
             return
         try:
             payload = resp.json()
         except Exception:
             return
-        detail = payload.get("aweme_detail")
-        if isinstance(detail, dict):
-            aweme_detail = detail
+        if not isinstance(payload, dict):
+            return
+        data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+        details = [payload.get('aweme_detail'), data.get('aweme_detail')]
+        details.extend(payload.get('item_list') or [])
+        details.extend(data.get('item_list') or [])
+        details.extend(payload.get('aweme_list') or [])
+        details.extend(data.get('aweme_list') or [])
+        target_id = expected_id or extract_aweme_id(str(page.url))
+        for detail in details:
+            if (isinstance(detail, dict) and target_id
+                    and str(detail.get('aweme_id')) == target_id):
+                aweme_detail = detail
+                break
 
-    page.on("request", on_request)
     page.on("response", on_response)
     try:
         page.goto(link, wait_until="commit", timeout=PROBE_NAVIGATION_TIMEOUT_MS)
@@ -351,39 +369,34 @@ def _capture_media_from_context(context: BrowserContext, link: str, wait_ms: int
         except Exception:
             pass
     except Exception as exc:
+        if 'net::err_cert_' in str(exc).lower():
+            raise MediaProbeError(
+                'tls_certificate_error', 'browser_navigation',
+                '浏览器 HTTPS 证书校验失败，请检查服务器或代理的受信任 CA 配置',
+                platform='douyin', causes=[str(exc)], action='health',
+            ) from exc
         raise TimeoutError(f"抖音页面打开超时或被平台拦截：{exc}") from exc
     page.wait_for_timeout(wait_ms)
-    # A fixed six-second wait can miss slower player initialization. Extend
-    # only an empty capture, in this same page, with a bounded six-second wait.
-    # Login/verification pages are still rejected below; no cookie access here.
+    # Wait for the requested work's details. An unrelated animation must not
+    # end the wait or count as a captured video.
     for _ in range(24):
-        if candidate_video_url or candidate_audio_url or aweme_detail:
+        if aweme_detail:
             break
         page.wait_for_timeout(250)
-
-    video_sources = page.evaluate(
-        """() => [...document.querySelectorAll('video')].map(v => ({
-            src: v.currentSrc || v.src,
-            paused: v.paused,
-            readyState: v.readyState,
-            duration: v.duration,
-            currentTime: v.currentTime,
-        }))"""
-    )
     final_url = page.url
     title = page.title()
     if any(marker in str(title).lower() for marker in ('captcha', 'security verification', '人机验证', '安全验证', '验证码')):
         raise MediaProbeError('verification_required', 'browser_page', '抖音页面要求交互验证，已停止自动解析')
     if any(marker in urlparse(str(final_url)).path.lower() for marker in ('/login', '/signin', '/passport')):
         raise MediaProbeError('authentication_required', 'browser_page', '抖音页面要求登录，请配置平台授权')
-    dom_video_sources = [item.get("src") for item in video_sources if item.get("src")]
-    return choose_media_capture(
-        candidate_video_url=candidate_video_url,
-        candidate_audio_url=candidate_audio_url,
-        dom_video_sources=dom_video_sources,
-        final_url=final_url,
-        title=title,
-        aweme_detail=aweme_detail,
+    if aweme_detail is not None:
+        capture = capture_from_aweme_detail(aweme_detail, final_url)
+        capture['request_user_agent'] = page.evaluate('navigator.userAgent')
+        return capture
+    raise MediaProbeError(
+        'resource_unverified', 'browser_capture',
+        '未能验证媒体属于目标作品，已忽略页面动画和其他资源',
+        platform='douyin', retryable=True, action='logs',
     )
 
 
@@ -410,7 +423,7 @@ def raise_if_generic_home_capture(capture: dict[str, Any]) -> None:
         )
 
 def capture_media_no_login(link: str, wait_ms: int = PROBE_WAIT_MS) -> dict[str, Any]:
-    with browser_context(user_agent=USER_AGENT) as (context, runtime, _version):
+    with browser_context() as (context, runtime, _version):
         capture = _capture_media_from_context(context, link, wait_ms=wait_ms)
         capture['browser_runtime'] = runtime
         return capture
@@ -580,6 +593,7 @@ class DouyinAdapter(BasePlatformAdapter):
                 "aweme_id": extract_aweme_id(capture.get("final_url") or normalized_link),
                 "image_count": len(image_assets),
             },
+            request_user_agent=capture.get('request_user_agent'),
         )
 
     def _build_image_assets(self, aweme_detail: dict[str, Any] | None) -> list[ImageAsset]:

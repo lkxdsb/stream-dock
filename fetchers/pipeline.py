@@ -51,11 +51,12 @@ def media_request_headers(result: MediaFetchResult, adapter, *, normalized_link:
 
 
 def sanitize_filename(name: str, max_length: int = 120) -> str:
+    """Clean a filename stem within a UTF-8 byte budget."""
     cleaned = INVALID_FILENAME_CHARS.sub("_", name).strip().rstrip(".")
     cleaned = re.sub(r"\s+", " ", cleaned)
     if not cleaned:
         cleaned = "media_output"
-    return cleaned[:max_length].strip()
+    return cleaned.encode('utf-8')[:max_length].decode('utf-8', errors='ignore').strip()
 
 
 def ensure_output_dir(raw_path: str) -> Path:

@@ -4,6 +4,7 @@ import contextvars
 import json
 import os
 import re
+from html import unescape
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
 
@@ -44,12 +45,12 @@ EXPLICIT_DENIAL_MESSAGES = {
 }
 
 
-def _explicit_denial(text: str, *, api_code=None) -> str | None:
+def _explicit_denial(text: str, *, api_code=None, include_verification: bool = True) -> str | None:
     text = text.casefold()
-    if api_code == -352 or any(marker in text for marker in (
+    if include_verification and (api_code == -352 or any(marker in text for marker in (
         "captcha", "security verification", "verification required", "challenge required",
         "验证码", "安全验证", "人机验证", "交互验证",
-    )):
+    ))):
         return "verification_required"
     if api_code in (-101, -401) or any(marker in text for marker in (
         "login required", "sign in required", "not logged in", "please log in", "please login",
@@ -68,6 +69,31 @@ def _explicit_denial(text: str, *, api_code=None) -> str | None:
     return None
 
 
+def _page_denial(html: str, *, include_button_denials: bool = False) -> str | None:
+    text = html[:8192].lstrip(' \t\r\n\ufeff')
+    if not text.startswith('<'):
+        return _explicit_denial(text, include_verification=False) or _explicit_denial(text)
+    # Strip non-visible content before looking for apparent headings or controls:
+    # a JavaScript template can itself contain <title> or <button> markup.
+    content = re.sub(r'<!--.*?(?:-->|$)', ' ', text, flags=re.S)
+    content = re.sub(r'<(script|style)\b[^>]*>.*?(?:</\1\s*>|$)', ' ', content, flags=re.I | re.S)
+    headings = ' '.join(re.findall(
+        r'<(?:title|h[12])\b[^>]*>([^<]+)</(?:title|h[12])\s*>', content, flags=re.I))
+    if not include_button_denials:
+        content = re.sub(r'<(footer|nav|header)\b[^>]*>.*?(?:</\1\s*>|$)', ' ', content, flags=re.I | re.S)
+    verification_buttons = ' '.join(re.findall(r'<button\b[^>]*>(.*?)</button\s*>', content, flags=re.I | re.S))
+    button_denial = _explicit_denial(unescape(re.sub(r'<[^>]+>', ' ', verification_buttons)))
+    visible = re.sub(r'<button\b[^>]*>.*?(?:</button\s*>|$)', ' ', content, flags=re.I | re.S)
+    visible = unescape(re.sub(r'<[^>]+>', ' ', visible))
+    # Strong visible access/limit messages outrank verification template text.
+    return (_explicit_denial(visible, include_verification=False)
+            or _explicit_denial(unescape(headings), include_verification=False)
+            or _explicit_denial(unescape(headings))
+            or _explicit_denial(visible)
+            or (button_denial if include_button_denials else
+                'verification_required' if button_denial == 'verification_required' else None))
+
+
 def _upstream_failure(code: str, stage: str, message: str, *, retry_after: int | None = None) -> MediaProbeError:
     return MediaProbeError(
         code, stage, message, platform="bilibili", retry_after=retry_after,
@@ -81,7 +107,7 @@ def _require_no_challenge(response, *, stage: str = 'metadata') -> None:
         raise _upstream_failure('verification_required', stage, 'Bilibili 平台要求交互验证')
 
 
-def _http_failure(error: Exception, *, stage: str) -> tuple[int | None, MediaProbeError | None]:
+def _http_failure(error: Exception, *, stage: str, page_response: bool = False) -> tuple[int | None, MediaProbeError | None]:
     if not isinstance(error, requests.HTTPError) or error.response is None:
         return None, error if isinstance(error, MediaProbeError) else None
     response = error.response
@@ -104,7 +130,13 @@ def _http_failure(error: Exception, *, stage: str) -> tuple[int | None, MediaPro
         if isinstance(payload, dict):
             code = _explicit_denial(str(payload.get("message") or ""), api_code=payload.get("code"))
         else:
-            code = _explicit_denial(body)
+            # API routes can return the same HTML error template as webpages.
+            # Class names or bundled scripts mentioning captcha are not an
+            # interactive challenge; only visible denial text is meaningful.
+            # An API's denied response can put the actual access requirement in
+            # a visible button. Ordinary webpages may instead have a generic
+            # login control while their public view API remains available.
+            code = _page_denial(body, include_button_denials=not page_response)
         if code is None:
             if status in COMPATIBILITY_STATUSES:
                 code = "upstream_access_rejected"
@@ -331,7 +363,8 @@ class BilibiliAdapter(BasePlatformAdapter):
     def __init__(self) -> None:
         strategy = os.environ.get(REQUEST_STRATEGY_ENV, "auto").strip().lower()
         self.request_strategy = strategy if strategy in {"auto", "browser", "curl"} else "auto"
-        self.download_user_agent = CURL_USER_AGENT if self.request_strategy == "curl" else USER_AGENT
+        self.metadata_user_agent = CURL_USER_AGENT if self.request_strategy == "curl" else USER_AGENT
+        self.download_user_agent = USER_AGENT
 
     def can_handle(self, raw_link: str) -> bool:
         try:
@@ -360,7 +393,7 @@ class BilibiliAdapter(BasePlatformAdapter):
         for _ in range(6):
             response = requests.get(
                 url,
-                headers={"User-Agent": self.download_user_agent},
+                headers={"User-Agent": self.metadata_user_agent},
                 timeout=30,
                 allow_redirects=False,
             )
@@ -396,7 +429,7 @@ class BilibiliAdapter(BasePlatformAdapter):
                 raise ValueError("Bilibili 分 P 参数 p 必须为正整数")
 
         cookies, cookie_source = load_bilibili_cookies()
-        video_data, final_url, request_user_agent, page_failure = self._fetch_metadata(normalized_link, cookies=cookies)
+        video_data, final_url, metadata_user_agent, page_failure = self._fetch_metadata(normalized_link, cookies=cookies)
         if page_failure is not None:
             capture_strategy = "api-view-fallback"
         else:
@@ -415,7 +448,7 @@ class BilibiliAdapter(BasePlatformAdapter):
             raise RuntimeError("Failed to extract Bilibili bvid/cid from page state")
 
         playurl_payload = self._fetch_playurl(
-            bvid=bvid, cid=cid, referer=final_url, cookies=cookies, user_agent=request_user_agent,
+            bvid=bvid, cid=cid, referer=final_url, cookies=cookies, user_agent=metadata_user_agent,
         )
         dash = (playurl_payload.get("dash") or {})
         video_streams = self._build_video_streams(
@@ -440,7 +473,7 @@ class BilibiliAdapter(BasePlatformAdapter):
             )
             stream_layout = "progressive"
         subtitle_tracks = self._fetch_subtitle_tracks(
-            bvid=bvid, cid=cid, referer=final_url, cookies=cookies, user_agent=request_user_agent,
+            bvid=bvid, cid=cid, referer=final_url, cookies=cookies, user_agent=metadata_user_agent,
         )
         if not video_streams:
             raise RuntimeError("No Bilibili video streams found in playurl response")
@@ -479,6 +512,7 @@ class BilibiliAdapter(BasePlatformAdapter):
             metadata={
                 "capture_strategy": capture_strategy,
                 "metadata_fallback_reason": page_failure,
+                "metadata_request_strategy": "curl" if metadata_user_agent == CURL_USER_AGENT else "browser",
                 "cookie_source": cookie_source,
                 "media_kind": "video",
                 "stream_layout": stream_layout,
@@ -487,33 +521,42 @@ class BilibiliAdapter(BasePlatformAdapter):
                 "content_scope": 'interactive-node' if ((video_data.get('rights') or {}).get('is_stein_gate') or video_data.get('stein_guide')) else 'selected-page',
                 "scope_warning": '互动视频仅导出当前节点，未包含其他剧情分支' if ((video_data.get('rights') or {}).get('is_stein_gate') or video_data.get('stein_guide')) else ('仅导出当前分 P，未包含其他分 P' if len(pages) > 1 else None),
             },
-            request_user_agent=request_user_agent,
+            request_user_agent=self.download_user_agent,
         )
 
     def _fetch_metadata(self, normalized_link: str, *, cookies) -> tuple[dict[str, Any], str, str, str | None]:
         path = urlparse(normalized_link).path
         can_use_view_api = BVID_PATTERN.fullmatch(path) or AID_PATTERN.fullmatch(path)
-        user_agent = self.download_user_agent
+        user_agent = self.metadata_user_agent
         causes: list[str] = []
+        final_url = normalized_link
+        retry_api_only = False
         while True:
             strategy = "curl" if user_agent == CURL_USER_AGENT else "browser"
-            final_url = normalized_link
-            try:
-                response = _get_page_with_scoped_cookies(normalized_link, cookies, user_agent=user_agent)
-                response.raise_for_status()
-                final_url = _ensure_bilibili_url(response.url, "Bilibili redirect")
-                _check_bilibili_redirect(final_url)
-                data = self._extract_page_metadata(response.text)
-                return data, final_url, user_agent, None
-            except (requests.RequestException, RuntimeError, json.JSONDecodeError) as error:
-                page_status, page_failure = _http_failure(error, stage="metadata")
-                page_reason = _metadata_reason(error, page_status)
-                causes.append(f"{strategy} web-page: {page_reason}")
-                if page_failure and (not can_use_view_api or page_failure.code in EXPLICIT_DENIAL_MESSAGES):
-                    page_failure.causes = causes
-                    raise page_failure from None
-                if not can_use_view_api:
-                    raise
+            if not retry_api_only:
+                try:
+                    response = _get_page_with_scoped_cookies(normalized_link, cookies, user_agent=user_agent)
+                    response.raise_for_status()
+                    final_url = _ensure_bilibili_url(response.url, "Bilibili redirect")
+                    _check_bilibili_redirect(final_url)
+                    data = self._extract_page_metadata(response.text)
+                    return data, final_url, user_agent, None
+                except (requests.RequestException, RuntimeError, json.JSONDecodeError) as error:
+                    page_status, page_failure = _http_failure(error, stage="metadata", page_response=True)
+                    page_reason = _metadata_reason(error, page_status)
+                    causes.append(f"{strategy} web-page: {page_reason}")
+                    # A webpage challenge is scoped to the page route. A separate
+                    # public view API may still serve the requested video's data;
+                    # that API's own verification/auth/limit denials remain fatal.
+                    page_verification = bool(page_failure and page_failure.code == 'verification_required')
+                    if page_failure and (not can_use_view_api or (
+                            page_failure.code in EXPLICIT_DENIAL_MESSAGES and not page_verification)):
+                        page_failure.causes = causes
+                        raise page_failure from None
+                    if not can_use_view_api:
+                        raise
+                    if page_verification:
+                        final_url = normalized_link
 
             try:
                 data = self._fetch_via_view_api(normalized_link, cookies=cookies, user_agent=user_agent)
@@ -525,12 +568,13 @@ class BilibiliAdapter(BasePlatformAdapter):
                 if (
                     self.request_strategy == "auto"
                     and user_agent == USER_AGENT
-                    and page_status in COMPATIBILITY_STATUSES
-                    and page_failure and page_failure.code == "upstream_access_rejected"
                     and api_status in COMPATIBILITY_STATUSES
                     and api_failure and api_failure.code == "upstream_access_rejected"
                 ):
+                    # Retry only the independently rejected API. Replaying the
+                    # page adds no metadata and could revisit a real page gate.
                     user_agent = CURL_USER_AGENT
+                    retry_api_only = True
                     continue
                 if api_failure:
                     api_failure.causes = causes
@@ -554,12 +598,7 @@ class BilibiliAdapter(BasePlatformAdapter):
             ):
                 raise RuntimeError("Failed to extract Bilibili bvid/cid from page state")
         except (RuntimeError, json.JSONDecodeError):
-            # A normal page can contain a login button. Check its title and headings.
-            text = html[:8192]
-            if text.lstrip().startswith("<"):
-                headings = re.findall(r"<(?:title|h[12])\b[^>]*>([^<]+)</(?:title|h[12])\s*>", text, flags=re.I)
-                text = " ".join(headings)
-            code = _explicit_denial(text)
+            code = _page_denial(html)
             if code:
                 raise _upstream_failure(code, "metadata", f"Bilibili {EXPLICIT_DENIAL_MESSAGES[code]}") from None
             raise
@@ -586,7 +625,7 @@ class BilibiliAdapter(BasePlatformAdapter):
         response = requests.get(
             VIEW_ENDPOINT,
             params=params,
-            headers={"User-Agent": user_agent or self.download_user_agent, "Referer": normalized_link},
+            headers={"User-Agent": user_agent or self.metadata_user_agent, "Referer": normalized_link},
             cookies=cookies,
             timeout=30,
             allow_redirects=False,
@@ -621,7 +660,7 @@ class BilibiliAdapter(BasePlatformAdapter):
                 "fourk": "1",
             },
             headers={
-                "User-Agent": user_agent or self.download_user_agent,
+                "User-Agent": user_agent or self.metadata_user_agent,
                 "Referer": referer,
             },
             cookies=cookies,
@@ -647,7 +686,7 @@ class BilibiliAdapter(BasePlatformAdapter):
             response = requests.get(
                 PLAYER_V2_ENDPOINT,
                 params={"bvid": bvid, "cid": str(cid)},
-                headers={"User-Agent": user_agent or self.download_user_agent, "Referer": referer},
+                headers={"User-Agent": user_agent or self.metadata_user_agent, "Referer": referer},
                 cookies=cookies,
                 timeout=30,
                 allow_redirects=False,

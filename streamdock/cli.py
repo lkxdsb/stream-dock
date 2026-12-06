@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from pathlib import Path
+import re
 import sys
 
 from . import __version__
@@ -45,7 +47,7 @@ def _inputs(parser):
 
 
 def build_parser():
-    parser = Parser(prog='sd', description='StreamDock 媒体获取与文件转换。也可直接输入 sd 文件路径。')
+    parser = Parser(prog='sd', description='StreamDock 媒体获取与文件转换。sd 链接直接下载；sd 文件路径选择转换格式。')
     parser.set_defaults(json=False, quiet=False)
     _global_options(parser)
     commands = parser.add_subparsers(dest='command')
@@ -58,11 +60,15 @@ def build_parser():
     convert.add_argument('--recursive', action='store_true', help='递归转换目录内文件')
     convert.add_argument('--naming', choices=('append', 'keep', 'skip', 'overwrite', 'timestamp'), default='append')
     convert.add_argument('--image-quality', type=_integer_between(1, 100))
-    convert.add_argument('--audio-bitrate', type=_integer_between(32, 512))
-    convert.add_argument('--audio-sample-rate', type=_integer_between(0, 192000))
+    convert.add_argument('--audio-bitrate', type=_integer_between(32, 512), help='音频码率，kbit/s，输入需含音轨')
+    convert.add_argument('--audio-sample-rate', type=_integer_between(0, 192000),
+                         help='音频采样率，Hz；0 使用默认，正数要求输入含音轨')
     convert.add_argument('--video-max-width', type=_integer_between(0, 7680))
     convert.add_argument('--video-fps', type=_integer_between(0, 240))
     convert.add_argument('--video-crf', type=_integer_between(0, 51))
+    convert.add_argument('--video-bitrate', type=_integer_between(0, 100000), help='视频码率，kbit/s，0 表示自动')
+    convert.add_argument('--hardware-acceleration', choices=('software', 'videotoolbox'),
+                         help='software 或 macOS MP4 编码 videotoolbox，实际能力取决于 FFmpeg')
     convert.add_argument('--password-file')
     convert.add_argument('--dry-run', action='store_true', help='输出转换计划')
 
@@ -73,7 +79,7 @@ def build_parser():
         subcommand = actions.add_parser(action, help=help_text)
         _global_options(subcommand)
         _inputs(subcommand)
-        subcommand.add_argument('--cookies-file')
+        subcommand.add_argument('--cookies-file', help='单次授权文件，仅支持 B站、抖音、快手、微博、小红书、视频号')
         if action == 'download':
             subcommand.add_argument('--format', default='auto', help='auto 或媒体导出格式')
             selection = subcommand.add_mutually_exclusive_group()
@@ -105,6 +111,10 @@ def _formats(args):
         from fetchers.exporters import OUTPUT_FORMATS
         items = [make_result(name, 'success', format=name, kind=spec.kind, mode=spec.mode)
                  for name, spec in OUTPUT_FORMATS.items()]
+        items.insert(0, make_result('auto', 'success', format='auto', kind='auto', mode='auto',
+                                    description='按作品类型选择 MP4、M4A 或图片 ZIP'))
+        items.append(make_result('zip', 'success', format='zip', kind='images', mode='archive',
+                                 description='保存原图及图片 ZIP'))
     else:
         from converters.registry import list_capabilities, normalize_format
         seen = set()
@@ -153,46 +163,19 @@ def _doctor(args):
 
 
 def _render(payload, json_output):
-    if json_output:
-        print(json.dumps(payload, ensure_ascii=False))
-        return
-    for item in payload['results']:
-        if payload['command'] == 'formats':
-            if 'source' in item:
-                availability = '可用' if item['available'] else '需要 ' + ', '.join(item['missingDependencies'])
-                print(f"{item['source']} → {item['target']}  {item['level']}  {availability}")
-                if item.get('notes') and item['level'] in {'basic', 'vendor'}:
-                    print(f"  {item['notes']}")
-            else:
-                print(f"{item['format']}  {item['kind']}  {item['mode']}")
-        elif payload['command'] == 'doctor':
-            print(f"{item['input']}  {item.get('dependencyStatus', item['status'])}  {item.get('detail', '')}")
-        else:
-            print(f"{item['input']}  {item['status']}")
-            if item.get('platform'):
-                print(f"  {item.get('title', '')}  {item['platform']}  {item.get('mediaKind', '')}")
-            if payload['command'] == 'media.probe':
-                for kind in ('video', 'audio'):
-                    for stream in item.get('streams', {}).get(kind, []):
-                        resolution = f"{stream['width']}×{stream['height']}" if stream.get('width') and stream.get('height') else ''
-                        size = str(stream['sizeBytes']) + ' B' if stream.get('sizeBytes') is not None else '大小未知'
-                        print(f"  {kind}  {stream['id']}  {stream.get('quality') or ''}  "
-                              f"{resolution}  {stream.get('codec') or ''}  {size}")
-                if item.get('imageCount'):
-                    print(f"  图片数量 {item['imageCount']}")
-            if item.get('planned'):
-                print(f"  计划 {json.dumps(item.get('plan'), ensure_ascii=False)}")
-            for output in item.get('outputs', []):
-                print(f"  {output['path']}")
-            for warning in item.get('warnings', []):
-                print(f"  {warning.get('message', str(warning)) if isinstance(warning, dict) else warning}", file=sys.stderr)
-        if item.get('error'):
-            print(item['error']['message'], file=sys.stderr)
-    if payload.get('error'):
-        print(payload['error']['message'], file=sys.stderr)
-    if payload.get('candidates'):
-        values = [candidate.get('target', candidate.get('format', '')) for candidate in payload['candidates']]
-        print('可选目标 ' + ', '.join(values), file=sys.stderr)
+    from .presentation import render
+    return render(payload, json_output)
+
+
+def _is_media_input(value):
+    try:
+        path = Path(value).expanduser()
+        if (path.is_absolute() or value.startswith(('./', '../', '.\\', '..\\'))
+                or re.match(r'^[A-Za-z]:[\\/]|^\\\\', value) or path.exists()):
+            return False
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return re.search(r'https?://\S+', value, re.IGNORECASE) is not None
 
 
 def main(argv=None):
@@ -203,7 +186,7 @@ def main(argv=None):
         insertion += 1
     commands = {'convert', 'media', 'formats', 'doctor', '--help', '-h', '--version'}
     if insertion < len(arguments) and arguments[insertion] not in commands:
-        arguments.insert(insertion, 'convert')
+        arguments[insertion:insertion] = ['media', 'download'] if _is_media_input(arguments[insertion]) else ['convert']
     command = arguments[insertion] if insertion < len(arguments) and arguments[insertion] in commands else 'convert'
     if command == 'media':
         actions = [value for value in arguments[insertion + 1:] if value not in {'--json', '--quiet'}]
@@ -214,7 +197,7 @@ def main(argv=None):
         json_output = args.json
         command = args.command or 'convert'
         if args.command is None:
-            raise CommandError('input_required', '使用 sd 文件路径开始转换，或使用 --help 查看命令。')
+            raise CommandError('input_required', '使用 sd 链接下载、sd 文件路径转换，或使用 --help 查看命令。')
         if args.command == 'convert':
             from .conversion import run
             payload, code = run(args)

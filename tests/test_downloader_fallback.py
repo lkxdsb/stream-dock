@@ -102,6 +102,41 @@ def test_successful_full_get_makes_no_fallback_requests(http_media, tmp_path):
     assert seen == [('/primary', None, 'identity')]
 
 
+@pytest.mark.parametrize('status', [200, 206])
+@pytest.mark.parametrize('declared_length', [False, True])
+@pytest.mark.parametrize('provider_size', [None, 5])
+def test_unsolicited_whole_object_range_needs_no_fallback(
+    http_media, tmp_path, status, declared_length, provider_size,
+):
+    headers = {'Content-Range': 'bytes 0-4/5', 'Content-Type': 'video/mp4'}
+    if declared_length:
+        headers['Content-Length'] = 5
+    origin, seen = http_media(lambda *_: (status, headers, b'media'))
+    destination = tmp_path / 'media.bin'
+    progress = []
+
+    download_media(
+        origin + '/primary', destination, user_agent='test',
+        alternate_urls=[origin + '/backup'], range_fallback=True,
+        expected_size=provider_size, progress_callback=progress.append,
+    )
+
+    assert destination.read_bytes() == b'media'
+    assert not (tmp_path / 'media.bin.download').exists()
+    assert seen == [('/primary', None, 'identity')]
+    assert progress[-1] == 100
+
+
+def test_generic_unsolicited_whole_object_200_is_published(http_media, tmp_path):
+    origin, seen = http_media(lambda *_: (200, {'Content-Range': 'bytes 0-4/5'}, b'media'))
+    destination = tmp_path / 'media.bin'
+
+    download_media(origin + '/media', destination, user_agent='test')
+
+    assert destination.read_bytes() == b'media'
+    assert seen == [('/media', None, 'identity')]
+
+
 def test_backup_full_get_starts_over_after_primary_disconnect(http_media, tmp_path):
     def respond(path, _requested_range):
         if path == '/primary':
@@ -202,6 +237,7 @@ def test_fallback_caps_distinct_sources_and_reports_safe_stage_causes(http_media
     assert not destination.exists()
 
 
+@pytest.mark.parametrize('status', [200, 206])
 @pytest.mark.parametrize(
     ('headers', 'body'),
     [
@@ -219,8 +255,8 @@ def test_fallback_caps_distinct_sources_and_reports_safe_stage_causes(http_media
     ids=['wrong-start', 'wrong-end', 'impossible-end', 'unknown-total', 'length-mismatch',
          'disconnect', 'short-close-delimited', 'long-close-delimited', 'encoded', 'multipart'],
 )
-def test_invalid_range_response_never_publishes(http_media, tmp_path, headers, body):
-    origin, _ = http_media(lambda _, interval: (206, headers, body) if interval else (567, {}, b''))
+def test_invalid_range_response_never_publishes(http_media, tmp_path, status, headers, body):
+    origin, _ = http_media(lambda _, interval: (status, headers, body) if interval else (567, {}, b''))
     destination = tmp_path / 'media.bin'
 
     with pytest.raises(MediaProbeError):
@@ -314,6 +350,49 @@ def test_range_ignoring_full_response_is_accepted_only_at_zero(http_media, tmp_p
 
     assert destination.read_bytes() == b'media'
     assert [interval for _, interval, _ in seen] == [None, 'bytes=0-4194303']
+
+
+def test_range_ignoring_whole_object_200_is_accepted_at_zero(http_media, tmp_path):
+    def respond(_path, interval):
+        return (200, {'Content-Range': 'bytes 0-4/5'}, b'media') if interval else (567, {}, b'')
+
+    origin, seen = http_media(respond)
+    destination = tmp_path / 'media.bin'
+
+    download_media(origin + '/media', destination, user_agent='test', range_fallback=True)
+
+    assert destination.read_bytes() == b'media'
+    assert [interval for _, interval, _ in seen] == [None, 'bytes=0-4194303']
+
+
+def test_range_ignoring_whole_object_200_cannot_append_to_prefix(http_media, tmp_path):
+    def respond(_path, interval):
+        if interval is None:
+            return 567, {}, b''
+        if interval == 'bytes=0-4194303':
+            return segment(0, CHUNK - 1, CHUNK + 1, b'a' * CHUNK)
+        return 200, {'Content-Range': 'bytes 0-4/5', 'Content-Length': 5}, b'media'
+
+    origin, seen = http_media(respond)
+    destination = tmp_path / 'media.bin'
+
+    with pytest.raises(MediaProbeError):
+        download_media(origin + '/media', destination, user_agent='test', range_fallback=True)
+
+    assert not destination.exists()
+    assert not (tmp_path / 'media.bin.download').exists()
+    assert [interval for _, interval, _ in seen] == [None, 'bytes=0-4194303', 'bytes=4194304-4194304']
+
+
+def test_unsolicited_whole_object_200_checks_provider_size(http_media, tmp_path):
+    origin, _ = http_media(lambda *_: (200, {'Content-Range': 'bytes 0-4/5'}, b'media'))
+    destination = tmp_path / 'media.bin'
+
+    with pytest.raises(MediaProbeError):
+        download_media(origin + '/media', destination, user_agent='test', range_fallback=True, expected_size=6)
+
+    assert not destination.exists()
+    assert not (tmp_path / 'media.bin.download').exists()
 
 
 def test_range_ignoring_200_cannot_advertise_partial_content(http_media, tmp_path):
@@ -410,8 +489,10 @@ def test_generic_416_never_validates_existing_file(http_media, tmp_path):
     assert [interval for _, interval, _ in seen] == ['bytes=5-']
 
 
+@pytest.mark.parametrize('whole_object_range', [False, True])
 @pytest.mark.parametrize('status,headers,body,code', [
     (403, {'CF-Mitigated': 'challenge'}, b'', 'verification_required'),
+    (200, {'CF-Mitigated': 'challenge'}, b'media', 'verification_required'),
     (200, {'Content-Type': 'text/html'}, b'<html>Captcha verification required</html>', 'verification_required'),
     (200, {'Content-Type': 'text/html'}, b'<html>Please log in to continue</html>', 'authentication_required'),
     (403, {'Content-Type': 'text/plain'}, b'Membership required', 'content_entitlement_required'),
@@ -421,7 +502,11 @@ def test_generic_416_never_validates_existing_file(http_media, tmp_path):
     (200, {'Content-Type': 'application/json'}, b'{"code":-101}', 'authentication_required'),
     (200, {'Content-Type': 'application/json'}, b'{"code":-352}', 'verification_required'),
 ])
-def test_explicit_download_denial_stops_all_candidates(http_media, tmp_path, status, headers, body, code):
+def test_explicit_download_denial_stops_all_candidates(
+    http_media, tmp_path, status, headers, body, code, whole_object_range,
+):
+    if whole_object_range:
+        headers = {'Content-Range': f'bytes 0-{max(0, len(body) - 1)}/{len(body)}', **headers}
     origin, seen = http_media(lambda *_: (status, {'Content-Length': len(body), **headers}, body))
     destination = tmp_path / 'media.bin'
     with pytest.raises(MediaProbeError) as caught:

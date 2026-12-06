@@ -5,6 +5,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import requests
+from error_catalog import classify_probe_exception
 
 from fetchers.adapters.base import BasePlatformAdapter
 from fetchers.adapters.common import (
@@ -17,6 +18,8 @@ from fetchers.adapters.common import (
     host_matches,
 )
 from fetchers.models import MediaFetchResult, MediaStream
+from fetchers.errors import MediaProbeError
+from fetchers.x_syndication import fetch_syndication_metadata
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -57,9 +60,79 @@ class TwitterXAdapter(BasePlatformAdapter):
             response.raise_for_status()
             payload = json.loads(extract_script_json_by_id(response.text, "__NEXT_DATA__"))
             return self._build_structured_result(normalized_link, response.url, payload)
-        except Exception:
-            capture = capture_media_with_browser(normalized_link, user_agent=USER_AGENT)
-            return self._build_fallback_result(normalized_link, capture)
+        except Exception as exc:
+            initial = classify_probe_exception(exc)
+            if initial['code'] in {'verification_required', 'rate_limited', 'authentication_required', 'content_entitlement_required'}:
+                raise
+            page_cause = self._failure_cause('request', exc)
+            try:
+                return self._build_syndication_result(normalized_link)
+            except MediaProbeError as sdk_exc:
+                sdk_exc.platform = self.platform_name
+                sdk_exc.causes = [page_cause, *sdk_exc.causes,
+                                  self._failure_cause('syndication', sdk_exc)][:6]
+                if sdk_exc.code not in {'parser_failed', 'dependency_unavailable'}:
+                    raise
+                sdk_failure = sdk_exc
+            except Exception as sdk_exc:
+                sdk_failure = MediaProbeError(
+                    'parser_failed', 'metadata', 'X SDK 元数据结构无法解析',
+                    causes=[page_cause, self._failure_cause('syndication', sdk_exc)],
+                )
+            try:
+                capture = capture_media_with_browser(normalized_link, user_agent=USER_AGENT)
+                return self._build_fallback_result(normalized_link, capture)
+            except Exception as browser_exc:
+                current = initial if isinstance(exc, requests.RequestException) else classify_probe_exception(browser_exc)
+                raise MediaProbeError(
+                    current['code'], current.get('stage', 'parser'), current['message'],
+                    retryable=current.get('retryable', False), platform=self.platform_name,
+                    causes=[*sdk_failure.causes, self._failure_cause('browser', browser_exc)][:6],
+                    retry_after=current.get('retryAfter'), action=current.get('action'),
+                ) from browser_exc
+
+    @staticmethod
+    def _failure_cause(phase: str, exc: Exception) -> str:
+        # Reuse the error catalog's bounded URL/credential redaction for history.
+        info = classify_probe_exception(MediaProbeError(
+            'parser_failed', 'metadata', str(exc)))
+        return f"{phase}: {type(exc).__name__}: {info['message']}"[:320]
+
+    def _build_syndication_result(self, normalized_link: str) -> MediaFetchResult:
+        status = fetch_syndication_metadata(self._extract_status_id(normalized_link))
+        requested_id = self._extract_status_id(normalized_link)
+        returned_id = status.get('id_str')
+        if not isinstance(returned_id, str) or returned_id != requested_id:
+            raise MediaProbeError('resource_unverified', 'metadata', 'X SDK 返回的实际作品 ID 缺失或与目标不符')
+        details = status.get('mediaDetails')
+        if not isinstance(details, list) or any(not isinstance(item, dict) for item in details):
+            raise MediaProbeError('resource_unverified', 'metadata', 'X SDK 未提供可核实的原生媒体列表')
+        native = [item for item in details if item.get('type') == 'video']
+        if len(native) > 1:
+            raise MediaProbeError('multiple_media_unsupported', 'metadata', 'X 作品含多个原生视频，当前无法作为单文件下载')
+        if not native:
+            raise MediaProbeError('resource_unverified', 'metadata', 'X 目标作品没有可核实的原生视频')
+        media = native[0]
+        video_info = media.get('video_info')
+        variants = video_info.get('variants') if isinstance(video_info, dict) else None
+        video_streams = self._build_video_streams(variants) if isinstance(variants, list) else []
+        if not video_streams:
+            raise MediaProbeError('resource_unverified', 'metadata', 'X 原生视频没有可用的 HTTP MP4 媒体流')
+        user = status.get('user')
+        duration = video_info.get('duration_millis')
+        metadata = {'resolve_method': 'syndication-sdk', 'raw_platform_id': returned_id}
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and 0 <= duration < float('inf'):
+            metadata['duration_seconds'] = duration / 1000
+        title = status.get('full_text') or status.get('text')
+        return MediaFetchResult(
+            platform=self.platform_name, content_type='video',
+            title=title if isinstance(title, str) and title else 'x_video',
+            source_url=normalized_link, final_url=normalized_link,
+            cover_url=media.get('media_url_https') if isinstance(media.get('media_url_https'), str) else None,
+            author=user.get('name') if isinstance(user, dict) and isinstance(user.get('name'), str) else None,
+            video_streams=video_streams, preferred_video=max(video_streams, key=lambda stream: stream.bitrate or 0),
+            metadata=metadata, request_user_agent=USER_AGENT,
+        )
 
     def _build_structured_result(
         self,
@@ -106,17 +179,26 @@ class TwitterXAdapter(BasePlatformAdapter):
     def _build_video_streams(self, variants: list[dict[str, Any]]) -> list[MediaStream]:
         streams: list[MediaStream] = []
         for variant in variants:
-            if variant.get("content_type") != "video/mp4":
+            if not isinstance(variant, dict) or variant.get("content_type") != "video/mp4":
                 continue
             stream_url = variant.get("url")
-            if not stream_url:
+            if not isinstance(stream_url, str):
                 continue
+            try:
+                parsed = urlparse(stream_url)
+                if parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username or parsed.password:
+                    continue
+            except ValueError:
+                continue
+            bitrate = variant.get('bitrate')
+            if not isinstance(bitrate, int) or isinstance(bitrate, bool) or bitrate < 0:
+                bitrate = None
             streams.append(
                 MediaStream(
                     url=stream_url,
                     stream_type="video",
                     container="mp4",
-                    bitrate=variant.get("bitrate"),
+                    bitrate=bitrate,
                 )
             )
         return streams

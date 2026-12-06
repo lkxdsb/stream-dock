@@ -10,7 +10,7 @@ import pytest
 
 os.environ['STREAMDOCK_TASK_STORAGE_PATH'] = ''
 
-from fetchers.adapters.bilibili import BilibiliAdapter
+from fetchers.adapters.bilibili import BilibiliAdapter, USER_AGENT
 from fetchers.models import ExportRequest, MediaFetchResult, MediaStream
 from fetchers.pipeline import export_resolved_media
 
@@ -34,7 +34,7 @@ def controlled_bilibili(tmp_path):
             interval = self.headers.get('Range')
             seen.append((self.path, ua, interval))
             status, body, extra = 200, data, {}
-            if ua != 'curl/8.7.1':
+            if ua != USER_AGENT:
                 status, body = 403, b'wrong client'
             elif self.path.startswith('/redirect-referer') and self.headers.get('Referer') != 'https://www.bilibili.com/video/BV1xx411c7mD/':
                 status, body = 403, b'wrong referer'
@@ -78,7 +78,7 @@ def resolved(base, path='/primary'):
                             'https://www.bilibili.com/video/BV1Ci1Az5EsP/',
                             'https://www.bilibili.com/video/BV1Ci1Az5EsP/', None, None,
                             video_streams=[video], preferred_video=video,
-                            request_user_agent='curl/8.7.1')
+                            request_user_agent=USER_AGENT)
 
 
 def test_export_reuses_recovered_ua_and_recovers_same_stream(controlled_bilibili, tmp_path):
@@ -87,7 +87,7 @@ def test_export_reuses_recovered_ua_and_recovers_same_stream(controlled_bilibili
                                    adapter=BilibiliAdapter(), normalized_link='https://www.bilibili.com/')
     assert result['validation']['valid'] is True
     assert Path(result['output_file']).stat().st_size > 0
-    assert seen and all(ua == 'curl/8.7.1' for _, ua, _ in seen)
+    assert seen and all(ua == USER_AGENT for _, ua, _ in seen)
     assert any(path == '/backup' and interval is not None for path, _, interval in seen)
 
 
@@ -96,7 +96,7 @@ def test_web_sampling_reuses_recovered_ua(controlled_bilibili):
     base, _, seen = controlled_bilibili
     result = serialize_probe_result(resolved(base, '/readable'))
     assert result['videoStreams'][0]['resourceStatus'] == 'sampled'
-    assert seen and seen[0][1] == 'curl/8.7.1'
+    assert seen and seen[0][1] == USER_AGENT
 
 
 def test_export_checks_declared_stream_size_before_publication(controlled_bilibili, tmp_path):
@@ -136,7 +136,7 @@ def test_diagnostic_checks_provider_size(controlled_bilibili, tmp_path):
     base, data, _ = controlled_bilibili
     stream = MediaStream(base + '/readable', 'video', filesize=len(data) + 100)
     with pytest.raises(RuntimeError, match='声明|完整|大小|长度'):
-        _download(stream, tmp_path / 'short.mp4', {'User-Agent': 'curl/8.7.1', 'Referer': base}, time.monotonic() + 20)
+        _download(stream, tmp_path / 'short.mp4', {'User-Agent': USER_AGENT, 'Referer': base}, time.monotonic() + 20)
 
 
 def test_diagnostic_rejects_incomplete_206_object(controlled_bilibili, tmp_path):
@@ -146,7 +146,7 @@ def test_diagnostic_rejects_incomplete_206_object(controlled_bilibili, tmp_path)
     stream = MediaStream(base + '/readable', 'video')
     with pytest.raises(RuntimeError, match='完整|范围|partial|range'):
         _download(stream, tmp_path / 'partial.mp4',
-                  {'User-Agent': 'curl/8.7.1', 'Referer': base, 'Range': 'bytes=0-1023'}, time.monotonic() + 20)
+                  {'User-Agent': USER_AGENT, 'Referer': base, 'Range': 'bytes=0-1023'}, time.monotonic() + 20)
 
 
 def test_probe_failure_trace_is_logged_with_safe_causes(monkeypatch, caplog):

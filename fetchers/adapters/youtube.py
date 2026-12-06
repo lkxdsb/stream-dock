@@ -6,6 +6,7 @@ from typing import Any
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 import requests
+from error_catalog import classify_probe_exception
 
 from fetchers.adapters.base import BasePlatformAdapter
 from fetchers.adapters.common import (
@@ -17,6 +18,7 @@ from fetchers.adapters.common import (
     host_matches,
 )
 from fetchers.models import MediaFetchResult, MediaStream, SubtitleTrack
+from fetchers.errors import MediaProbeError
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -102,10 +104,23 @@ class YoutubeAdapter(BasePlatformAdapter):
                 },
             )
         except Exception as exc:
-            if "YouTube 需要登录或验证" in str(exc):
+            if not isinstance(exc, MediaProbeError) and "YouTube 需要登录或验证" in str(exc):
                 return self._build_ytdlp_chrome_result(normalized_link)
-            capture = capture_media_with_browser(normalized_link, user_agent=USER_AGENT)
-            return self._build_fallback_result(normalized_link, capture)
+            initial = classify_probe_exception(exc)
+            if initial['code'] in {'verification_required', 'rate_limited', 'authentication_required', 'content_entitlement_required'}:
+                raise
+            try:
+                capture = capture_media_with_browser(normalized_link, user_agent=USER_AGENT)
+                return self._build_fallback_result(normalized_link, capture)
+            except Exception as browser_exc:
+                current = initial if isinstance(exc, requests.RequestException) else classify_probe_exception(browser_exc)
+                causes = [f'request: {type(exc).__name__}: {exc}',
+                          f'browser: {type(browser_exc).__name__}: {browser_exc}']
+                raise MediaProbeError(
+                    current['code'], current.get('stage', 'parser'), current['message'],
+                    retryable=current.get('retryable', False), platform=self.platform_name,
+                    causes=causes, retry_after=current.get('retryAfter'), action=current.get('action'),
+                ) from browser_exc
 
     def _extract_player_response(self, html: str) -> dict[str, Any]:
         match = PLAYER_RESPONSE_PATTERN.search(html)

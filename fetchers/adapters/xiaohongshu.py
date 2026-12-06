@@ -4,13 +4,13 @@ import json
 import html as html_lib
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 from fetchers.auth_context import scoped_request
 
 from fetchers.adapters.base import BasePlatformAdapter
 from fetchers.adapters.common import (
-    capture_media_with_browser,
     collect_subtitle_tracks_from_payload,
     ensure_supported_host,
     extract_balanced_json_after,
@@ -20,7 +20,11 @@ from fetchers.adapters.common import (
     should_fallback_to_browser,
 )
 from fetchers.models import MediaFetchResult, MediaStream
+from fetchers import browser_runtime
 from fetchers.browser_runtime import BrowserUnavailableError
+from fetchers.errors import MediaProbeError
+
+EMPTY_SET_LITERAL = re.compile(r"(?<![\w$])new\s+Set\s*\(\s*\[\s*\]\s*\)")
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -30,8 +34,8 @@ USER_AGENT = (
 
 class XiaohongshuAdapter(BasePlatformAdapter):
     platform_name = "xiaohongshu"
-    supported_hosts = ("xiaohongshu.com",)
-    short_link_hosts = ("xhslink.com",)
+    supported_hosts = ("xiaohongshu.com", "rednote.com")
+    short_link_hosts = ("xhslink.com", "xhslink.cn")
     download_user_agent = USER_AGENT
     download_referer = "https://www.xiaohongshu.com/"
 
@@ -47,7 +51,8 @@ class XiaohongshuAdapter(BasePlatformAdapter):
         candidate = extract_first_url(raw_link).strip()
         host = get_url_host(candidate)
         if host_matches(host, self.supported_hosts):
-            return ensure_supported_host(candidate, self.supported_hosts, "XiaoHongShu")
+            self._check_page_url(candidate)
+            return candidate
         if not host_matches(host, self.short_link_hosts):
             raise ValueError(f"Unsupported XiaoHongShu host: {candidate}")
         response = scoped_request('get',
@@ -56,9 +61,12 @@ class XiaohongshuAdapter(BasePlatformAdapter):
             timeout=30,
         )
         response.raise_for_status()
-        return ensure_supported_host(response.url, self.supported_hosts, "XiaoHongShu")
+        self._check_page_url(response.url)
+        return response.url
 
     def fetch_media(self, normalized_link: str) -> MediaFetchResult:
+        self._check_page_url(normalized_link)
+        requested_note_id = self._extract_note_id(normalized_link)
         try:
             response = scoped_request('get',
                 normalized_link,
@@ -66,75 +74,150 @@ class XiaohongshuAdapter(BasePlatformAdapter):
                 timeout=30,
             )
             response.raise_for_status()
-            payload = self._extract_initial_state(response.text)
-            note = self._extract_note(payload)
-            media = ((note.get("video") or {}).get("media") or {})
-            raw_stream_groups = (media.get("stream") or {})
+            self._check_page_url(response.url, requested_note_id)
+            try:
+                payload = self._extract_initial_state(response.text)
+                note = self._extract_note(payload, requested_note_id)
+                return self._build_note_result(normalized_link, response.url, note, requested_note_id,
+                                               page_html=response.text)
+            except MediaProbeError:
+                raise
+            except (RuntimeError, ValueError):
+                # Content may discuss gates; use page text only when no bound
+                # structured video is available. Ignore translation scripts.
+                visible_html = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", "", response.text,
+                                      flags=re.IGNORECASE | re.DOTALL)
+                title = re.search(r"<title\b[^>]*>(.*?)</title>", visible_html, re.IGNORECASE | re.DOTALL)
+                self._check_page_content(
+                    html_lib.unescape(title.group(1)) if title else "",
+                    html_lib.unescape(re.sub(r"<[^>]+>", " ", visible_html)),
+                )
+                raise
 
-            video_streams = self._build_video_streams(raw_stream_groups)
-            audio_streams = self._build_audio_streams(media.get("audioStream"))
-            if not video_streams:
-                raise RuntimeError("No XiaoHongShu video stream found")
-
-            preferred_video = max(video_streams, key=lambda s: ((s.height or 0), (s.width or 0), (s.bitrate or 0)))
-            preferred_audio = max(audio_streams, key=lambda s: (s.bitrate or 0)) if audio_streams else None
-
-            return MediaFetchResult(
-                platform=self.platform_name,
-                content_type="video",
-                title=note.get("title") or self._fallback_title(note.get("noteId") or self._extract_note_id(response.url)),
-                source_url=normalized_link,
-                final_url=response.url,
-                cover_url=self._extract_cover_url(note) or self._extract_meta_cover_url(response.text),
-                author=((note.get("user") or {}).get("nickname")),
-                video_streams=video_streams,
-                audio_streams=audio_streams,
-                preferred_video=preferred_video,
-                preferred_audio=preferred_audio,
-                subtitle_tracks=collect_subtitle_tracks_from_payload(
-                    note,
-                    source="xiaohongshu-native",
-                    base_url=response.url,
-                    default_format="json",
-                ),
-                metadata={
-                    "resolve_method": "embedded-json",
-                    "raw_platform_id": note.get("noteId"),
-                },
-            )
         except Exception as exc:
             if not should_fallback_to_browser(exc):
                 raise
             try:
-                capture = capture_media_with_browser(normalized_link, user_agent=USER_AGENT)
+                return self._fetch_browser_state(normalized_link, requested_note_id)
             except BrowserUnavailableError as browser_error:
                 browser_error.causes.insert(0, f'http_parser: {type(exc).__name__}: {exc}')
                 raise
-            return self._build_fallback_result(normalized_link, capture)
 
     def _extract_initial_state(self, html: str) -> dict[str, Any]:
         raw_state = extract_balanced_json_after(html, "window.__INITIAL_STATE__=", "{")
         return json.loads(self._sanitize_js_object_literal(raw_state))
 
-    def _extract_note(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _extract_note(self, payload: dict[str, Any], requested_note_id: str) -> dict[str, Any]:
         direct_note = payload.get("note")
         if isinstance(direct_note, dict):
             if isinstance(direct_note.get("video"), dict) or isinstance(direct_note.get("imageList"), list):
-                return direct_note
+                if direct_note.get("noteId") == requested_note_id:
+                    return direct_note
+                if "noteId" in direct_note:
+                    raise MediaProbeError('resource_unverified', 'metadata', '小红书页面笔记 ID 与目标不符')
 
-            current_note_id = direct_note.get("currentNoteId")
-            note_detail_map = direct_note.get("noteDetailMap") or {}
-            if isinstance(current_note_id, str) and isinstance(note_detail_map, dict):
-                detail = note_detail_map.get(current_note_id) or {}
-                if isinstance(detail, dict) and isinstance(detail.get("note"), dict):
-                    return detail["note"]
-
+            note_detail_map = direct_note.get("noteDetailMap")
             if isinstance(note_detail_map, dict):
-                for detail in note_detail_map.values():
-                    if isinstance(detail, dict) and isinstance(detail.get("note"), dict):
-                        return detail["note"]
+                detail = note_detail_map.get(requested_note_id)
+                if isinstance(detail, dict) and isinstance(detail.get("note"), dict):
+                    note = detail["note"]
+                    if "noteId" in note and note["noteId"] != requested_note_id:
+                        raise MediaProbeError('resource_unverified', 'metadata', '小红书页面笔记 ID 与目标不符')
+                    return note
 
-        raise RuntimeError("Failed to extract XiaoHongShu note payload")
+        raise RuntimeError("Failed to extract XiaoHongShu requested note payload")
+
+    def _check_page_url(self, url: str, requested_note_id: str | None = None) -> None:
+        ensure_supported_host(url, self.supported_hosts, "XiaoHongShu")
+        path = urlsplit(url).path.lower()
+        if path == '/404' or path.startswith('/404/'):
+            raise MediaProbeError('content_unavailable', 'metadata', '当前笔记暂时无法浏览，平台未返回目标内容')
+        if re.search(r"/(?:login|signin|passport)(?:/|$)", path):
+            raise MediaProbeError('authentication_required', 'metadata', '小红书页面要求登录')
+        if re.match(r"/(?:captcha|verify|verification)(?:/|$)", path):
+            raise MediaProbeError('verification_required', 'metadata', '小红书页面要求交互验证，已停止自动解析')
+        note_id = self._extract_note_id(url)
+        if not note_id:
+            raise MediaProbeError('resource_unverified', 'metadata', '小红书链接未包含可验证的目标笔记 ID')
+        if requested_note_id is not None and note_id != requested_note_id:
+            raise MediaProbeError('resource_unverified', 'metadata', '小红书跳转后的笔记 ID 与目标不符')
+
+    @staticmethod
+    def _check_page_content(title: str, visible_text: str) -> None:
+        if any(marker in title.lower() for marker in (
+            'captcha', 'security verification', '人机验证', '安全验证', '验证码',
+        )):
+            raise MediaProbeError('verification_required', 'metadata', '小红书页面要求交互验证，已停止自动解析')
+        if '当前笔记暂时无法浏览' in visible_text:
+            raise MediaProbeError('content_unavailable', 'metadata', '当前笔记暂时无法浏览，请在平台确认内容状态')
+
+    def _fetch_browser_state(self, normalized_link: str, requested_note_id: str) -> MediaFetchResult:
+        with browser_runtime.browser_context(user_agent=USER_AGENT) as (context, runtime, _version):
+            page = context.new_page()
+            response = page.goto(normalized_link, wait_until="domcontentloaded", timeout=120_000)
+            if response is not None and response.status >= 400:
+                # Preserve the shared typed HTTP handling, including Retry-After.
+                failure = requests.Response()
+                failure.status_code = response.status
+                failure.url = page.url
+                failure.headers.update(response.headers)
+                failure.raise_for_status()
+            page.wait_for_timeout(10_000)
+            snapshot = page.evaluate("""() => ({
+                state: window.__INITIAL_STATE__ || null,
+                title: document.title,
+                text: document.body?.innerText || '',
+            })""")
+            self._check_page_url(page.url, requested_note_id)
+            payload = snapshot.get('state')
+            try:
+                if not isinstance(payload, dict):
+                    raise RuntimeError('No matching XiaoHongShu structured state available')
+                note = self._extract_note(payload, requested_note_id)
+                result = self._build_note_result(normalized_link, page.url, note, requested_note_id,
+                                                 resolve_method='playwright-fallback')
+            except RuntimeError as exc:
+                if isinstance(exc, MediaProbeError):
+                    raise
+                self._check_page_content(str(snapshot.get('title') or ''), str(snapshot.get('text') or ''))
+                raise MediaProbeError(
+                    'resource_unverified', 'browser_capture',
+                    '小红书页面没有匹配目标笔记的可用结构化视频数据', causes=[str(exc)],
+                ) from exc
+            result.metadata['browser_runtime'] = runtime
+            return result
+
+    def _build_note_result(
+        self, normalized_link: str, final_url: str, note: dict[str, Any], requested_note_id: str,
+        *, page_html: str = "", resolve_method: str = "embedded-json",
+    ) -> MediaFetchResult:
+        media = ((note.get("video") or {}).get("media") or {})
+        video_streams = self._build_video_streams(media.get("stream") or {})
+        audio_streams = self._build_audio_streams(media.get("audioStream"))
+        if not video_streams:
+            raise RuntimeError("No XiaoHongShu video stream found")
+        preferred_video = max(video_streams, key=lambda s: ((s.height or 0), (s.width or 0), (s.bitrate or 0)))
+        preferred_audio = max(audio_streams, key=lambda s: (s.bitrate or 0)) if audio_streams else None
+        return MediaFetchResult(
+            platform=self.platform_name,
+            content_type="video",
+            title=note.get("title") or self._fallback_title(requested_note_id),
+            source_url=normalized_link,
+            final_url=final_url,
+            cover_url=self._extract_cover_url(note) or self._extract_meta_cover_url(page_html),
+            author=((note.get("user") or {}).get("nickname")),
+            video_streams=video_streams,
+            audio_streams=audio_streams,
+            preferred_video=preferred_video,
+            preferred_audio=preferred_audio,
+            subtitle_tracks=collect_subtitle_tracks_from_payload(
+                note,
+                source="xiaohongshu-native" if resolve_method == "embedded-json" else "xiaohongshu-browser",
+                base_url=final_url,
+                default_format="json",
+            ),
+            metadata={"resolve_method": resolve_method, "raw_platform_id": requested_note_id},
+        )
 
     def _sanitize_js_object_literal(self, raw_state: str) -> str:
         parts: list[str] = []
@@ -160,6 +243,15 @@ class XiaohongshuAdapter(BasePlatformAdapter):
                 parts.append(ch)
                 index += 1
                 continue
+
+            # Modern state includes empty Sets in unrelated application state.
+            # Convert only this known data literal outside quoted strings.
+            if raw_state.startswith("new", index):
+                empty_set = EMPTY_SET_LITERAL.match(raw_state, index)
+                if empty_set:
+                    parts.append("[]")
+                    index = empty_set.end()
+                    continue
 
             if raw_state.startswith("undefined", index):
                 prev_char = raw_state[index - 1] if index > 0 else ""
@@ -278,41 +370,10 @@ class XiaohongshuAdapter(BasePlatformAdapter):
             return f"https://{value.split('://', 1)[1]}"
         return value if value.startswith("https://") else None
 
-    def _build_fallback_result(self, normalized_link: str, capture: dict[str, Any]) -> MediaFetchResult:
-        video_streams = [MediaStream(url=capture["video_url"], stream_type="video", container="mp4")]
-        audio_streams = (
-            [MediaStream(url=capture["audio_url"], stream_type="audio", container="m4a")]
-            if capture.get("audio_url")
-            else []
-        )
-        return MediaFetchResult(
-            platform=self.platform_name,
-            content_type="video",
-            title=capture.get("title") or self._fallback_title(self._extract_note_id(capture.get("final_url") or normalized_link)),
-            source_url=normalized_link,
-            final_url=capture.get("final_url") or normalized_link,
-            cover_url=capture.get("cover_url"),
-            author=capture.get("author"),
-            video_streams=video_streams,
-            audio_streams=audio_streams,
-            preferred_video=video_streams[0],
-            preferred_audio=audio_streams[0] if audio_streams else None,
-            subtitle_tracks=collect_subtitle_tracks_from_payload(
-                capture,
-                source="xiaohongshu-browser",
-                base_url=capture.get("final_url") or normalized_link,
-                default_format="json",
-            ),
-            metadata={
-                "resolve_method": "playwright-fallback",
-                "browser_runtime": capture.get('browser_runtime'),
-                "raw_platform_id": self._extract_note_id(normalized_link),
-            },
-        )
-
-    def _extract_note_id(self, normalized_link: str) -> str | None:
-        parts = [part for part in normalized_link.rstrip("/").split("/") if part]
-        return parts[-1] if parts else None
+    @staticmethod
+    def _extract_note_id(normalized_link: str) -> str | None:
+        match = re.fullmatch(r"/(?:explore|discovery/item)/([^/]+)/?", urlsplit(normalized_link).path)
+        return match.group(1) if match else None
 
     @staticmethod
     def _fallback_title(note_id: str | None) -> str:

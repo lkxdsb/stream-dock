@@ -1014,8 +1014,12 @@ class TiktokAdapterTests(unittest.TestCase):
                 return None
 
         with patch("fetchers.adapters.tiktok.requests.get", return_value=FakeResponse("<html></html>")):
-            with patch("fetchers.adapters.tiktok.capture_media_with_browser") as browser_capture:
-                result = adapter.fetch_media("https://www.tiktok.com/@demo/video/7350000000000000001")
+            with patch.object(adapter, '_extract_ytdlp_info', return_value={
+                'id': '7350000000000000001', 'title': 'TikTok metadata fixture',
+                'formats': [{'url': 'https://cdn.example.com/tiktok.mp4', 'vcodec': 'h264'}],
+            }):
+                with patch("fetchers.adapters.tiktok.capture_media_with_browser") as browser_capture:
+                    result = adapter.fetch_media("https://www.tiktok.com/@demo/video/7350000000000000001")
 
         self.assertEqual(result.metadata["resolve_method"], "yt-dlp")
         self.assertTrue(result.preferred_video.url.startswith("ytdlp:"))
@@ -1097,6 +1101,7 @@ class TwitterXAdapterTests(unittest.TestCase):
 
     def test_twitter_x_adapter_falls_back_to_browser_capture(self):
         from fetchers.adapters.twitter_x import TwitterXAdapter
+        from fetchers.errors import MediaProbeError
 
         adapter = TwitterXAdapter()
 
@@ -1118,7 +1123,9 @@ class TwitterXAdapterTests(unittest.TestCase):
             "audio_url": None,
         }
         with patch("fetchers.adapters.twitter_x.requests.get", return_value=FakeResponse("<html></html>")):
-            with patch("fetchers.adapters.twitter_x.capture_media_with_browser", return_value=fallback_capture):
+            with patch("fetchers.adapters.twitter_x.fetch_syndication_metadata", side_effect=MediaProbeError(
+                "dependency_unavailable", "metadata_dependency", "Offline browser recovery fixture"
+            )), patch("fetchers.adapters.twitter_x.capture_media_with_browser", return_value=fallback_capture):
                 result = adapter.fetch_media("https://x.com/demo/status/1800000000000000000")
 
         self.assertEqual(result.title, "fallback x")
@@ -1902,34 +1909,231 @@ class XiaohongshuAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unsupported XiaoHongShu host"):
                 adapter.normalize_link("https://xhslink.com/abc")
 
-    def test_xiaohongshu_adapter_falls_back_to_browser_capture(self):
-        adapter = XiaohongshuAdapter()
-
-        class FakeResponse:
-            def __init__(self, text: str):
-                self.text = text
-                self.url = "https://www.xiaohongshu.com/explore/66abc123"
-                self.status_code = 200
-
-            def raise_for_status(self):
-                return None
-
-        fallback_capture = {
-            "final_url": "https://www.xiaohongshu.com/explore/66abc123",
-            "title": "fallback xhs",
-            "author": "fallback 作者",
-            "cover_url": "https://example.com/fallback-cover.jpg",
-            "video_url": "https://cdn.example.com/fallback-xhs.mp4",
-            "audio_url": "https://cdn.example.com/fallback-xhs.m4a",
+    @staticmethod
+    def _xhs_note(note_id="66abc123"):
+        return {
+            "noteId": note_id, "title": "目标视频", "user": {"nickname": "目标作者"},
+            "video": {"media": {"stream": {"h264": [
+                {"masterUrl": "https://cdn.example.com/target.mp4", "height": 720},
+            ]}, "audioStream": {"url": "https://cdn.example.com/target.m4a"}}},
+            "subtitleList": [{"url": "https://cdn.example.com/subtitle/target.vtt"}],
         }
-        with patch("fetchers.adapters.xiaohongshu.requests.get", return_value=FakeResponse("<html></html>")):
-            with patch("fetchers.adapters.xiaohongshu.capture_media_with_browser", return_value=fallback_capture):
-                result = adapter.fetch_media("https://www.xiaohongshu.com/explore/66abc123")
 
-        self.assertEqual(result.title, "fallback xhs")
-        self.assertEqual(result.preferred_video.url, "https://cdn.example.com/fallback-xhs.mp4")
-        self.assertEqual(result.preferred_audio.url, "https://cdn.example.com/fallback-xhs.m4a")
+    @staticmethod
+    def _xhs_response(text, url="https://www.xiaohongshu.com/explore/66abc123"):
+        from types import SimpleNamespace
+        return SimpleNamespace(text=text, url=url, status_code=200, raise_for_status=lambda: None)
+
+    @staticmethod
+    def _xhs_browser(snapshot, url="https://www.rednote.com/explore/66abc123", status=200):
+        from unittest.mock import MagicMock
+        context = MagicMock()
+        page = context.new_page.return_value
+        page.url = url
+        page.goto.return_value.status = status
+        page.goto.return_value.headers = {}
+        page.evaluate.return_value = snapshot
+        browser = MagicMock()
+        browser.return_value.__enter__.return_value = (context, "mock-browser", "test")
+        return browser
+
+    def _assert_xhs_video_with_page_text(self, title, text):
+        import json
+        note = self._xhs_note()
+        note["title"] = title
+        note["desc"] = text
+        html = '<title>' + title + '</title><main>' + text + '</main>'
+        html += '<script>window.__INITIAL_STATE__=' + json.dumps({"note": note}) + '</script>'
+        for transport in ["http", "browser"]:
+            with self.subTest(transport=transport, title=title, text=text):
+                response = self._xhs_response(html if transport == "http" else "<html></html>")
+                snapshot = {"state": {"note": note}, "title": title, "text": text}
+                with patch("fetchers.adapters.xiaohongshu.requests.get", return_value=response):
+                    with patch("fetchers.browser_runtime.browser_context", self._xhs_browser(snapshot)):
+                        result = XiaohongshuAdapter().fetch_media("https://www.xiaohongshu.com/explore/66abc123")
+                self.assertEqual(result.title, title)
+                self.assertEqual(result.metadata["raw_platform_id"], "66abc123")
+                self.assertEqual(result.preferred_video.url, "https://cdn.example.com/target.mp4")
+                self.assertEqual(result.metadata["resolve_method"], "embedded-json" if transport == "http" else "playwright-fallback")
+
+    def test_xiaohongshu_bound_video_title_can_discuss_verification(self):
+        for title in ["验证码如何工作", "安全验证流程讲解", "captcha 示例"]:
+            self._assert_xhs_video_with_page_text(title, "验证原理教程正文")
+
+    def test_xiaohongshu_bound_video_body_can_quote_unavailable_message(self):
+        self._assert_xhs_video_with_page_text("错误提示讲解", "教程引用：当前笔记暂时无法浏览，展示该提示的处理方式")
+
+    def test_xiaohongshu_official_short_domain_redirect_preserves_signature(self):
+        adapter = XiaohongshuAdapter()
+        short = "https://xhslink.cn/a/demo?xsec_token=a%2Bb%3D&xsec_source=share"
+        final = "https://www.rednote.com/explore/66abc123?xsec_token=a%2Bb%3D&xsec_source=share"
+        self.assertTrue(adapter.can_handle(short))
+        self.assertTrue(adapter.can_handle(final))
+        with patch("fetchers.adapters.xiaohongshu.requests.get", return_value=self._xhs_response("", final)) as get:
+            self.assertEqual(adapter.normalize_link(short), final)
+            self.assertEqual(get.call_args.args[0], short)
+        self.assertEqual(adapter.normalize_link(final), final)
+        for spoof in ["https://xhslink.cn.evil.example/a", "https://rednote.com.evil.example/explore/66abc123",
+                      "https://www.rednote.com@evil.example/explore/66abc123"]:
+            self.assertFalse(adapter.can_handle(spoof))
+
+    def test_xiaohongshu_target_id_comes_only_from_note_path(self):
+        adapter = XiaohongshuAdapter()
+        self.assertEqual(adapter._extract_note_id("https://www.rednote.com/explore/66abc123/?xsec_token=other#other"), "66abc123")
+        self.assertEqual(adapter._extract_note_id("https://www.xiaohongshu.com/discovery/item/66abc123?other=1"), "66abc123")
+        self.assertIsNone(adapter._extract_note_id("https://www.rednote.com/404?noteId=66abc123"))
+        self.assertIsNone(adapter._extract_note_id("https://xhslink.cn/66abc123"))
+
+    def test_xiaohongshu_parses_modern_set_without_changing_quoted_text(self):
+        import json
+        note = self._xhs_note()
+        note["title"] = "new Set([]) undefined {保持原文}"
+        html = 'window.__INITIAL_STATE__={"translation":{"seen":new Set([]),"pending":undefined},"note":' + json.dumps(note) + '};'
+        with patch("fetchers.adapters.xiaohongshu.requests.get", return_value=self._xhs_response(html)):
+            result = XiaohongshuAdapter().fetch_media("https://www.xiaohongshu.com/explore/66abc123?xsec_token=other#other")
+        self.assertEqual(result.title, "new Set([]) undefined {保持原文}")
+        self.assertEqual(result.preferred_video.url, "https://cdn.example.com/target.mp4")
+        self.assertEqual(result.metadata["raw_platform_id"], "66abc123")
+
+    def test_xiaohongshu_exact_map_key_binds_missing_note_id(self):
+        import json
+        target = self._xhs_note()
+        del target["noteId"]
+        recommendation = self._xhs_note("recommendation")
+        recommendation["title"] = "无关推荐视频"
+        payload = {"note": {"currentNoteId": "recommendation", "noteDetailMap": {
+            "recommendation": {"note": recommendation},
+            "66abc123": {"note": target},
+        }}}
+        with patch("fetchers.adapters.xiaohongshu.requests.get", return_value=self._xhs_response('window.__INITIAL_STATE__=' + json.dumps(payload))):
+            result = XiaohongshuAdapter().fetch_media("https://www.xiaohongshu.com/explore/66abc123")
+        self.assertEqual(result.metadata["raw_platform_id"], "66abc123")
+        self.assertEqual(result.title, "目标视频")
+
+    def test_xiaohongshu_rejects_unrelated_or_conflicting_note_identity(self):
+        import json
+        from fetchers.errors import MediaProbeError
+        payloads = [
+            {"note": self._xhs_note("other")},
+            {"note": {"currentNoteId": "other", "noteDetailMap": {"other": {"note": self._xhs_note("other")}}}},
+            {"note": {"noteDetailMap": {"66abc123": {"note": self._xhs_note("other")}}}},
+        ]
+        for payload in payloads:
+            html = 'window.__INITIAL_STATE__=' + json.dumps(payload)
+            snapshot = {"state": payload, "title": "视频", "text": ""}
+            with self.subTest(payload=payload), patch("fetchers.adapters.xiaohongshu.requests.get", return_value=self._xhs_response(html)):
+                with patch("fetchers.browser_runtime.browser_context", self._xhs_browser(snapshot)):
+                    with self.assertRaises(MediaProbeError) as error:
+                        XiaohongshuAdapter().fetch_media("https://www.xiaohongshu.com/explore/66abc123")
+                self.assertEqual(error.exception.code, "resource_unverified")
+
+    def test_xiaohongshu_official_error_routes_are_terminal_unavailable(self):
+        from fetchers.errors import MediaProbeError
+        for final in ["https://www.rednote.com/404", "https://www.rednote.com/404/sec_demo"]:
+            with self.subTest(final=final), patch("fetchers.adapters.xiaohongshu.requests.get", return_value=self._xhs_response("<html></html>", final)):
+                with patch("fetchers.browser_runtime.browser_context", side_effect=AssertionError("browser must not launch")):
+                    with self.assertRaises(MediaProbeError) as error:
+                        XiaohongshuAdapter().fetch_media("https://www.xiaohongshu.com/explore/66abc123")
+                self.assertEqual(error.exception.code, "content_unavailable")
+        with patch("fetchers.adapters.xiaohongshu.requests.get", return_value=self._xhs_response("", "https://www.rednote.com/404")):
+            with self.assertRaises(MediaProbeError) as error:
+                XiaohongshuAdapter().normalize_link("https://xhslink.cn/a/demo")
+            self.assertEqual(error.exception.code, "content_unavailable")
+
+    def test_xiaohongshu_http_gate_and_unavailable_text_are_terminal(self):
+        from fetchers.errors import MediaProbeError
+        pages = [
+            ("https://www.rednote.com/explore/66abc123", "<title>安全验证</title>", "verification_required"),
+            ("https://www.rednote.com/login", "<title>登录</title>", "authentication_required"),
+            ("https://www.rednote.com/captcha", "<title>验证</title>", "verification_required"),
+            ("https://www.rednote.com/explore/66abc123", "<main>当前笔记暂时无法浏览，请打开小红书扫码查看</main>", "content_unavailable"),
+        ]
+        for final, html, code in pages:
+            with self.subTest(code=code), patch("fetchers.adapters.xiaohongshu.requests.get", return_value=self._xhs_response(html, final)):
+                with self.assertRaises(MediaProbeError) as error:
+                    XiaohongshuAdapter().fetch_media("https://www.xiaohongshu.com/explore/66abc123")
+                self.assertEqual(error.exception.code, code)
+
+    def test_xiaohongshu_http_redirect_cannot_change_requested_note(self):
+        import json
+        from fetchers.errors import MediaProbeError
+        html = 'window.__INITIAL_STATE__=' + json.dumps({"note": self._xhs_note("other")})
+        with patch("fetchers.adapters.xiaohongshu.requests.get", return_value=self._xhs_response(html, "https://www.rednote.com/explore/other")):
+            with self.assertRaises(MediaProbeError) as error:
+                XiaohongshuAdapter().fetch_media("https://www.xiaohongshu.com/explore/66abc123")
+        self.assertEqual(error.exception.code, "resource_unverified")
+
+    def test_xiaohongshu_explicit_http_network_and_auth_failures_do_not_launch_browser(self):
+        import requests
+        from fetchers.errors import MediaProbeError
+        errors = [requests.exceptions.SSLError("certificate"), requests.exceptions.ProxyError("Tunnel connection failed: 403"),
+                  requests.ConnectionError("connection failed"), requests.Timeout("timeout"),
+                  MediaProbeError("authentication_required", "auth", "login required")]
+        for status in [401, 403, 429]:
+            response = requests.Response()
+            response.status_code = status
+            response.headers["Retry-After"] = "30"
+            errors.append(requests.HTTPError("upstream", response=response))
+        for failure in errors:
+            with self.subTest(failure=failure), patch("fetchers.adapters.xiaohongshu.requests.get", side_effect=failure):
+                with self.assertRaises(type(failure)) as error:
+                    XiaohongshuAdapter().fetch_media("https://www.xiaohongshu.com/explore/66abc123")
+                self.assertIs(error.exception, failure)
+
+    def test_xiaohongshu_adapter_falls_back_to_browser_structured_state(self):
+        snapshot = {"state": {"note": self._xhs_note()}, "title": "视频", "text": ""}
+        browser = self._xhs_browser(snapshot)
+        with patch("fetchers.adapters.xiaohongshu.requests.get", return_value=self._xhs_response("<html></html>")):
+            with patch("fetchers.browser_runtime.browser_context", browser):
+                result = XiaohongshuAdapter().fetch_media("https://www.xiaohongshu.com/explore/66abc123")
+        self.assertEqual(result.title, "目标视频")
+        self.assertEqual(result.preferred_video.url, "https://cdn.example.com/target.mp4")
+        self.assertEqual(result.preferred_audio.url, "https://cdn.example.com/target.m4a")
         self.assertEqual(result.metadata["resolve_method"], "playwright-fallback")
+        self.assertEqual(result.metadata["raw_platform_id"], "66abc123")
+        self.assertEqual(result.metadata["browser_runtime"], "mock-browser")
+        self.assertEqual(result.subtitle_tracks[0].source, "xiaohongshu-browser")
+
+    def test_xiaohongshu_browser_rejects_generic_media_and_unrelated_state(self):
+        from fetchers.errors import MediaProbeError
+        for state in [None, {"note": self._xhs_note("other")},
+                      {"note": {"noteDetailMap": {"66abc123": {"note": self._xhs_note("other")}}}}]:
+            snapshot = {"state": state, "title": "广告", "text": "", "videoSources": ["https://cdn.example.com/ad-3840x2160.mp4"]}
+            with self.subTest(state=state), patch("fetchers.adapters.xiaohongshu.requests.get", return_value=self._xhs_response("<html></html>")):
+                with patch("fetchers.browser_runtime.browser_context", self._xhs_browser(snapshot)):
+                    with self.assertRaises(MediaProbeError) as error:
+                        XiaohongshuAdapter().fetch_media("https://www.xiaohongshu.com/explore/66abc123")
+                self.assertEqual(error.exception.code, "resource_unverified")
+
+    def test_xiaohongshu_browser_http_failure_keeps_status_and_retry_after(self):
+        import requests
+        browser = self._xhs_browser({"state": {"note": self._xhs_note()}}, status=429)
+        page = browser.return_value.__enter__.return_value[0].new_page.return_value
+        page.goto.return_value.headers = {"Retry-After": "30"}
+        with patch("fetchers.adapters.xiaohongshu.requests.get", return_value=self._xhs_response("<html></html>")):
+            with patch("fetchers.browser_runtime.browser_context", browser):
+                with self.assertRaises(requests.HTTPError) as error:
+                    XiaohongshuAdapter().fetch_media("https://www.xiaohongshu.com/explore/66abc123")
+        self.assertEqual(error.exception.response.status_code, 429)
+        self.assertEqual(error.exception.response.headers["Retry-After"], "30")
+
+    def test_xiaohongshu_browser_error_route_gate_and_target_change_are_terminal(self):
+        from fetchers.errors import MediaProbeError
+        cases = [
+            ("https://www.rednote.com/404", "视频", "content_unavailable"),
+            ("https://www.rednote.com/login", "登录", "authentication_required"),
+            ("https://www.rednote.com/captcha", "视频", "verification_required"),
+            ("https://www.rednote.com/explore/66abc123", "安全验证", "verification_required"),
+            ("https://www.rednote.com/explore/other", "视频", "resource_unverified"),
+        ]
+        for final, title, code in cases:
+            state = None if title == "安全验证" else {"note": self._xhs_note()}
+            snapshot = {"state": state, "title": title, "text": ""}
+            with self.subTest(code=code), patch("fetchers.adapters.xiaohongshu.requests.get", return_value=self._xhs_response("<html></html>")):
+                with patch("fetchers.browser_runtime.browser_context", self._xhs_browser(snapshot, final)):
+                    with self.assertRaises(MediaProbeError) as error:
+                        XiaohongshuAdapter().fetch_media("https://www.xiaohongshu.com/explore/66abc123")
+                self.assertEqual(error.exception.code, code)
 
 
 class WeiboAdapterTests(unittest.TestCase):
@@ -2140,6 +2344,8 @@ class ChannelsAdapterTests(unittest.TestCase):
             def __init__(self, payload: dict):
                 self._payload = payload
                 self.status_code = 201
+                self.text = "<html></html>"
+                self.url = "https://channels.weixin.qq.com/finder-preview/pages/sph?id=A6aw3m5o99"
 
             def raise_for_status(self):
                 return None
@@ -2162,7 +2368,9 @@ class ChannelsAdapterTests(unittest.TestCase):
             "errMsg": "",
         }
 
-        with patch("fetchers.adapters.channels.requests.post", return_value=FakeResponse(payload)):
+        with patch("fetchers.adapters.channels.requests.post", return_value=FakeResponse(payload)), patch(
+            "fetchers.adapters.channels.requests.get", return_value=FakeResponse({})
+        ):
             with patch(
                 "fetchers.adapters.channels.capture_media_with_browser",
                 side_effect=RuntimeError("No media URL captured"),
@@ -2325,7 +2533,12 @@ class ChannelsAdapterTests(unittest.TestCase):
             def raise_for_status(self):
                 return None
 
-        with patch("fetchers.adapters.channels.requests.get", return_value=FakeResponse("<html></html>")):
+            def json(self):
+                return {"data": {"feedInfo": {}}, "errCode": 0, "errMsg": ""}
+
+        with patch("fetchers.adapters.channels.requests.get", return_value=FakeResponse("<html></html>")), patch(
+            "fetchers.adapters.channels.requests.post", return_value=FakeResponse("<html></html>")
+        ):
             with patch(
                 "fetchers.adapters.channels.capture_media_with_browser",
                 side_effect=RuntimeError("No media URL captured"),

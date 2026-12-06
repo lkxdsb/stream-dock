@@ -5,16 +5,48 @@ import re
 import requests
 
 
+# Typed failures carry the current outcome. Historical text must not pick its UI
+# category, title or action (for example TLS -> recovery HTTP 503).
+_PROBE_CONTRACTS = {
+    'network_unavailable': ('network', '网络请求未完成', 'retry', '重新执行'),
+    'network_timeout': ('network', '网络请求超时', 'retry', '重新执行'),
+    'proxy_connect_rejected': ('network', '代理 CONNECT 连接失败', 'logs', '查看诊断'),
+    'tls_certificate_error': ('environment', 'HTTPS 证书校验失败', 'health', '检查证书环境'),
+    'rate_limited': ('provider', '平台请求受限', 'retry', '稍后重试'),
+    'upstream_access_rejected': ('provider', '平台拒绝访问', 'logs', '查看诊断'),
+    'content_unavailable': ('provider', '未取得可用作品详情', 'reselect', '检查作品链接'),
+    'authentication_required': ('authorization', '当前内容需要登录或权限', 'auth', '配置平台授权'),
+    'content_entitlement_required': ('authorization', '当前账号未解锁内容', 'auth', '配置平台授权'),
+    'verification_required': ('provider', '平台要求交互验证', 'logs', '查看验证诊断'),
+    'download_size_exceeded': ('resource', '下载超过配置大小上限', 'settings', '检查下载设置'),
+    'parser_failed': ('provider', '媒体解析未完成', 'logs', '查看诊断'),
+    'resource_unverified': ('resource', '候选资源待核实', 'logs', '查看诊断'),
+    'resource_invalid': ('resource', '候选资源无效', 'retry', '重新解析'),
+    'browser_unavailable': ('environment', '浏览器解析不可用', 'health', '检查环境'),
+    'browser_busy': ('environment', '浏览器解析繁忙', 'retry', '稍后重试'),
+    'task_cancelled': ('task', '任务已取消', 'retry', '重新提交'),
+    'multiple_media_unsupported': ('provider', '当前作品含多个媒体', 'logs', '查看诊断'),
+}
+
+
 def _last_error_line(raw: str, fallback: str) -> str:
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
     last = lines[-1] if lines else fallback
     prefixes = ('ValueError:', 'RuntimeError:', 'TimeoutError:', 'OSError:')
     if ':' in last and any(last.startswith(prefix) for prefix in prefixes):
         last = last.split(':', 1)[1].strip()
-    last = re.sub(r'https?://[^\s]+', '[url]', last, flags=re.I)
-    last = re.sub(r'(?i)\b(?:cookie|authorization)\s*:\s*[^\r\n]+', '[credential]', last)
+    last = re.sub(r'(?:https?|socks(?:4a?|5h?)?)://[^\s]+', '[url]', last, flags=re.I)
+    last = re.sub(r'''(?i)\b(?:cookie|authorization|proxy-authorization)["']?\s*[:=]\s*[^\r\n]+''', '[credential]', last)
     last = re.sub(r'(?i)(?:SESSDATA|bili_jct|sessionid|cookie)=([^\s;]+)', '[credential]', last)
     return f'{last[:317]}...' if len(last) > 320 else last
+
+
+def _probe_contract(code: str, message: str) -> dict[str, Any]:
+    category, title, action, action_label = _PROBE_CONTRACTS.get(
+        code, ('unknown', '任务未完成', 'logs', '查看运行记录'))
+    return {'code': code, 'category': category, 'title': title,
+            'message': _last_error_line(message, '链接探测失败'),
+            'action': action, 'actionLabel': action_label}
 
 
 def classify_error(raw_error: str | None, *, fallback: str = '操作失败') -> dict[str, Any]:
@@ -44,6 +76,10 @@ def classify_error(raw_error: str | None, *, fallback: str = '操作失败') -> 
 
     if not raw:
         return result('unknown_error', 'unknown', '任务未完成', fallback, retryable=True, action='logs', action_label='查看运行记录')
+    if any(marker in lowered for marker in ('err_cert_', 'certificate_verify_failed')) or '证书校验失败' in raw:
+        return result('tls_certificate_error', 'environment', 'HTTPS 证书校验失败',
+                      'HTTPS 证书校验失败，请检查服务器或代理的受信任 CA 配置。',
+                      retryable=False, action='health', action_label='检查证书环境')
     if 'browser unavailable:' in lowered or 'run "playwright install chrome"' in lowered:
         return result('browser_unavailable', 'environment', '浏览器解析不可用', '请管理员检查浏览器运行环境；纯 HTTP 解析仍可使用。', retryable=False, action='health', action_label='检查环境')
     if 'browser concurrency limit reached' in lowered:
@@ -62,6 +98,10 @@ def classify_error(raw_error: str | None, *, fallback: str = '操作失败') -> 
         return result('authorization_expired', 'authorization', '平台授权已失效', '请更新该平台授权后重新提交。', retryable=False, action='auth', action_label='更新授权')
     if 'resource invalid' in lowered or '资源返回非媒体内容' in raw:
         return result('resource_invalid', 'resource', '候选资源无效', '平台返回的候选地址不是可下载媒体，请重新解析或切换候选流。', retryable=True, action='retry', action_label='重新解析')
+    if '未能验证媒体属于目标作品' in raw:
+        return result('resource_unverified', 'resource', '未确认目标作品',
+                      '未能验证媒体属于目标作品，已忽略页面动画和其他资源。',
+                      retryable=True, action='logs', action_label='查看诊断')
     if 'resource unverified' in lowered or '资源尚未核实' in raw:
         return result('resource_unverified', 'resource', '候选资源待核实', '仅取得媒体元数据，尚未证明候选资源可下载。', retryable=True, action='retry', action_label='重新核实')
     if '取消' in raw or 'cancelled' in lowered or 'canceled' in lowered:
@@ -87,7 +127,7 @@ def classify_error(raw_error: str | None, *, fallback: str = '操作失败') -> 
     if any(marker in lowered for marker in ('invalid url', 'invalid link', 'malformed url')) or any(marker in raw for marker in ('链接格式错误', '无效链接', '请输入链接')):
         return result('invalid_link', 'input', '链接格式不正确', '请粘贴完整的视频分享链接后重新识别。', retryable=False, action='reselect', action_label='重新输入链接')
     if any(marker in lowered for marker in ('capture failed in all strategies', 'window._router_data', 'no media url captured')) or any(marker in raw for marker in ('未能从页面提取', '分享链接已过期', '媒体资源不存在')):
-        return result('media_unavailable', 'provider', '未找到可用媒体资源', '分享链接可能已过期，或平台返回了风控页面。请重新复制链接后重试。', retryable=True, action='retry', action_label='重新识别')
+        return result('media_unavailable', 'provider', '未找到可用媒体资源', '本次未取得可用媒体资源，请查看阶段诊断后重试。', retryable=True, action='retry', action_label='重新识别')
     if 'requested video quality not found' in lowered or '所选清晰度已失效' in raw:
         return result('quality_unavailable', 'provider', '所选清晰度已失效', '请重新识别可用清晰度后再试。', retryable=True, action='retry', action_label='重新识别')
     if 'timeout' in lowered or 'timed out' in lowered or '超时' in raw:
@@ -103,8 +143,8 @@ def classify_error(raw_error: str | None, *, fallback: str = '操作失败') -> 
 def classify_probe_exception(exc: Exception) -> dict[str, Any]:
     """Classify typed parser failures before legacy message heuristics."""
     from fetchers.errors import MediaProbeError
-    info = classify_error(str(exc), fallback='链接探测失败')
     if isinstance(exc, MediaProbeError):
+        info = _probe_contract(exc.code, str(exc))
         info.update(code=exc.code, stage=exc.stage, retryable=exc.retryable)
         if exc.action:
             info['action'] = exc.action
@@ -115,7 +155,16 @@ def classify_probe_exception(exc: Exception) -> dict[str, Any]:
         if exc.causes:
             info['causes'] = [_last_error_line(cause, '阶段失败') for cause in exc.causes[:6]]
         return info
-    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+    info = classify_error(str(exc), fallback='链接探测失败')
+    if isinstance(exc, requests.exceptions.SSLError):
+        info = _probe_contract('tls_certificate_error', 'HTTPS 证书校验失败，请检查服务器或代理的受信任 CA 配置。')
+        info.update(code='tls_certificate_error', stage='tls', retryable=False, action='health')
+    elif isinstance(exc, requests.exceptions.ProxyError) and re.search(r'(?i)\btunnel\b', str(exc)):
+        match = re.search(r'(?i)(?:response|status|failed)\s*[:=,]?\s*(?:HTTP(?:/\d(?:\.\d)?)?\s+)?([45]\d{2})\b', str(exc))
+        status = f'（HTTP {match.group(1)}）' if match else ''
+        info = _probe_contract('proxy_connect_rejected', f'代理 CONNECT 隧道建立失败{status}；请检查代理连接条件。')
+        info.update(stage='proxy_connect', retryable=False)
+    elif isinstance(exc, requests.HTTPError) and exc.response is not None:
         status = exc.response.status_code
         mapping = {
             401: ('authentication_required', 'auth', False, 'auth'),
@@ -123,9 +172,14 @@ def classify_probe_exception(exc: Exception) -> dict[str, Any]:
             404: ('content_unavailable', 'http', False, 'reselect'),
             412: ('upstream_access_rejected', 'http', False, 'logs'),
             429: ('rate_limited', 'http', True, 'retry'),
+            500: ('network_unavailable', 'http', True, 'retry'),
+            502: ('network_unavailable', 'http', True, 'retry'),
+            503: ('network_unavailable', 'http', True, 'retry'),
+            504: ('network_unavailable', 'http', True, 'retry'),
         }
         if status in mapping:
             code, stage, retryable, action = mapping[status]
+            info = _probe_contract(code, '')
             info.update(code=code, stage=stage, retryable=retryable, action=action)
             info['message'] = {
                 401: '平台明确要求登录；请配置该平台授权后重试。',
@@ -133,7 +187,7 @@ def classify_probe_exception(exc: Exception) -> dict[str, Any]:
                 404: '平台未找到该内容；请检查分享链接是否仍有效。',
                 412: '平台拒绝当前访问条件；请检查服务器网络及平台限制。',
                 429: '平台请求受限；请按 Retry-After 等待后重试。',
-            }[status]
+            }.get(status, f'上游 HTTP 请求返回 {status}，本次未取得可用响应；请稍后重试。')
             if status == 429:
                 delay = str(exc.response.headers.get('Retry-After') or '')
                 if delay.isdigit():
@@ -141,8 +195,10 @@ def classify_probe_exception(exc: Exception) -> dict[str, Any]:
         else:
             info['stage'] = 'http'
     elif isinstance(exc, requests.Timeout):
+        info = _probe_contract('network_timeout', '网络请求超时，请稍后重试。')
         info.update(code='network_timeout', stage='network', retryable=True)
     elif isinstance(exc, requests.ConnectionError):
+        info = _probe_contract('network_unavailable', '网络连接失败，请检查网络后重试。')
         info.update(code='network_unavailable', stage='network', retryable=True)
     elif isinstance(exc, ValueError):
         info['stage'] = 'auth' if '授权' in str(exc) else 'normalization'

@@ -171,7 +171,7 @@ def test_dry_run_describes_path_without_creating_output(tmp_path):
     assert code == 0
     row = payload['results'][0]
     assert row['planned'] is True
-    assert row['plan']['capability']['engine'] == 'python/openpyxl'
+    assert row['plan']['capability']['engine'] == 'python'
     assert row['plan']['outputs'][0]['path'] == str(tmp_path / 'out' / 'report_converted.json')
     assert row['outputs'] == []
     assert not (tmp_path / 'out').exists()
