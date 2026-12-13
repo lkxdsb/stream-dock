@@ -6,6 +6,7 @@ from typing import Any
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 import requests
+from fetchers.auth_context import scoped_request
 from error_catalog import classify_probe_exception
 
 from fetchers.adapters.base import BasePlatformAdapter
@@ -59,7 +60,8 @@ class YoutubeAdapter(BasePlatformAdapter):
 
     def fetch_media(self, normalized_link: str) -> MediaFetchResult:
         try:
-            response = requests.get(
+            response = scoped_request(
+                "get",
                 normalized_link,
                 headers={"User-Agent": USER_AGENT, "Referer": self.download_referer},
                 timeout=30,
@@ -104,8 +106,8 @@ class YoutubeAdapter(BasePlatformAdapter):
                 },
             )
         except Exception as exc:
-            if not isinstance(exc, MediaProbeError) and "YouTube 需要登录或验证" in str(exc):
-                return self._build_ytdlp_chrome_result(normalized_link)
+            if isinstance(exc, MediaProbeError):
+                raise
             initial = classify_probe_exception(exc)
             if initial['code'] in {'verification_required', 'rate_limited', 'authentication_required', 'content_entitlement_required'}:
                 raise
@@ -135,7 +137,13 @@ class YoutubeAdapter(BasePlatformAdapter):
             return
         reason = status.get("reason") or status_code
         if status_code in {"LOGIN_REQUIRED", "AGE_CHECK_REQUIRED"} or "sign in" in str(reason).lower():
-            raise RuntimeError(f"YouTube 需要登录或验证：{reason}")
+            verification = "bot" in str(reason).lower()
+            message = "YouTube 要求人机验证" if verification else "YouTube 要求登录或年龄验证"
+            raise MediaProbeError(
+                "verification_required" if verification else "authentication_required",
+                "auth", message + "，请在浏览器完成验证，再到设置 → 平台授权更新 YouTube 登录态后重试。",
+                platform="youtube", action="auth",
+            )
         raise RuntimeError(f"YouTube 当前不可播放：{reason}")
 
     def _build_streams(self, raw_streams: list[dict[str, Any]], *, expected_type: str) -> list[MediaStream]:
@@ -296,32 +304,6 @@ class YoutubeAdapter(BasePlatformAdapter):
             metadata={
                 "resolve_method": "playwright-fallback",
                 "raw_platform_id": self._extract_video_id_from_watch_url(normalized_link),
-            },
-        )
-
-    def _build_ytdlp_chrome_result(self, normalized_link: str) -> MediaFetchResult:
-        video_id = self._extract_video_id_from_watch_url(normalized_link)
-        stream = MediaStream(
-            url=f"ytdlp+chrome:{normalized_link}",
-            stream_type="video",
-            container="mp4",
-            quality_label="yt-dlp + Chrome Cookie",
-        )
-        return MediaFetchResult(
-            platform=self.platform_name,
-            content_type="video",
-            title=f"youtube_{video_id or 'video'}",
-            source_url=normalized_link,
-            final_url=normalized_link,
-            cover_url=None,
-            author=None,
-            video_streams=[stream],
-            audio_streams=[],
-            preferred_video=stream,
-            preferred_audio=None,
-            metadata={
-                "resolve_method": "yt-dlp-chrome-cookies",
-                "raw_platform_id": video_id,
             },
         )
 

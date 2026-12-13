@@ -156,7 +156,10 @@ def classify_probe_exception(exc: Exception) -> dict[str, Any]:
             info['causes'] = [_last_error_line(cause, '阶段失败') for cause in exc.causes[:6]]
         return info
     info = classify_error(str(exc), fallback='链接探测失败')
-    if isinstance(exc, requests.exceptions.SSLError):
+    if isinstance(exc, requests.exceptions.SSLError) and 'certificate' not in str(exc).lower():
+        info = _probe_contract('network_unavailable', 'TLS 连接中断，请检查网络或代理后重试。')
+        info.update(code='network_unavailable', stage='tls', retryable=True, action='retry')
+    elif isinstance(exc, requests.exceptions.SSLError):
         info = _probe_contract('tls_certificate_error', 'HTTPS 证书校验失败，请检查服务器或代理的受信任 CA 配置。')
         info.update(code='tls_certificate_error', stage='tls', retryable=False, action='health')
     elif isinstance(exc, requests.exceptions.ProxyError) and re.search(r'(?i)\btunnel\b', str(exc)):

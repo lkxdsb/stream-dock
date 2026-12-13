@@ -875,7 +875,7 @@ class YoutubeAdapterTests(unittest.TestCase):
         self.assertEqual(result.title, "fallback youtube")
         self.assertEqual(result.metadata["resolve_method"], "playwright-fallback")
 
-    def test_youtube_adapter_uses_chrome_cookie_ytdlp_for_login_required(self):
+    def test_youtube_login_required_does_not_invent_stream(self):
         from fetchers.adapters.youtube import YoutubeAdapter
 
         adapter = YoutubeAdapter()
@@ -895,11 +895,12 @@ class YoutubeAdapterTests(unittest.TestCase):
 
         with patch("fetchers.adapters.youtube.requests.get", return_value=FakeResponse(html)):
             with patch("fetchers.adapters.youtube.capture_media_with_browser") as fallback:
-                result = adapter.fetch_media("https://www.youtube.com/watch?v=ofAgMbcoSZc")
+                from fetchers.errors import MediaProbeError
+                with self.assertRaises(MediaProbeError) as caught:
+                    adapter.fetch_media("https://www.youtube.com/watch?v=ofAgMbcoSZc")
 
         fallback.assert_not_called()
-        self.assertEqual(result.metadata["resolve_method"], "yt-dlp-chrome-cookies")
-        self.assertTrue(result.preferred_video.url.startswith("ytdlp+chrome:"))
+        self.assertEqual(caught.exception.code, "verification_required")
 
 
 class TiktokAdapterTests(unittest.TestCase):

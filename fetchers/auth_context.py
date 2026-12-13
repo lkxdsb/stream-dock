@@ -17,9 +17,11 @@ from typing import Iterator
 from urllib.parse import urlsplit
 
 import requests
+from fetchers.youtube_tls import youtube_get
 
 
 PLATFORM_DOMAINS = {
+    'youtube': ('youtube.com',),
     'bilibili': ('bilibili.com',), 'douyin': ('douyin.com', 'iesdouyin.com'),
     'kuaishou': ('kuaishou.com', 'gifshow.com', 'chenzhongtech.com'),
     'weibo': ('weibo.com', 'weibo.cn'), 'xiaohongshu': ('xiaohongshu.com',),
@@ -286,6 +288,8 @@ def scoped_request(method: str, url: str, **kwargs):
     if profile and _matches(host, PLATFORM_DOMAINS[profile.platform]):
         if kwargs.get('cookies') is None:
             kwargs['cookies'] = cookie_jar(profile)
+    if method.lower() == "get":
+        return youtube_get(url, **kwargs)
     return getattr(requests, method.lower())(url, **kwargs)
 
 
