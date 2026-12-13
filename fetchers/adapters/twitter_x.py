@@ -52,7 +52,8 @@ class TwitterXAdapter(BasePlatformAdapter):
 
     def fetch_media(self, normalized_link: str) -> MediaFetchResult:
         try:
-            response = requests.get(
+            from fetchers.read_retry import retry_read
+            response = retry_read(requests.get,
                 normalized_link,
                 headers={"User-Agent": USER_AGENT, "Referer": self.download_referer},
                 timeout=30,

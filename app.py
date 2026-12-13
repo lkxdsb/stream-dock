@@ -47,6 +47,7 @@ from converters.executor import convert_file_with_timeout
 from converters.registry import find_capability, infer_input_format, list_capabilities, normalize_format, targets_for_source
 from converters.contracts import release_status
 from converters.sniff import validate_declared_format
+from error_guidance import guidance, contextual, platform_for_link, summarize_batches
 from error_catalog import classify_error, classify_probe_exception
 from fetchers.adapters.bilibili import USER_AGENT as BILIBILI_USER_AGENT, reset_manual_cookie_overrides, set_manual_cookie_overrides
 from fetchers.models import ImageAsset, MediaFetchResult, MediaStream, SubtitleTrack
@@ -1071,6 +1072,8 @@ def run_media_fetch(payload: dict[str, object]) -> dict[str, object]:
         'subtitleCount': len(subtitle_files),
         'availableSubtitleCount': subtitle_count,
         'scopeWarning': extract_first_match(stdout, re.compile(_MEDIA_RESULT_PREFIX + r'交付范围[：:]\s*(.+)$')),
+        'coverFailed': bool(success and not cover_file and extract_first_match(
+            stdout, re.compile(_MEDIA_RESULT_PREFIX + r'cover failed: (true)$'))),
         'subtitleJob': subtitle_job,
         'assets': {
             'cover': cover_file,
@@ -1396,7 +1399,41 @@ def readiness(outputPath: str | None = None):
 @app.post('/api/health/browser/refresh')
 def refresh_browser_health():
     from fetchers.browser_runtime import browser_capability
-    return JSONResponse({'success': True, 'browser': browser_capability(refresh=True)})
+    return JSONResponse({'success': True, 'browser': browser_capability(refresh=True),
+                         'mediaQueuePaused': media_queue.is_paused()})
+
+
+_network_check_lock = Lock()
+_CHECK_HOSTS = {
+    'youtube': 'www.youtube.com', 'bilibili': 'www.bilibili.com', 'douyin': 'www.douyin.com',
+    'weibo': 'weibo.com', 'twitter_x': 'x.com', 'tiktok': 'www.tiktok.com',
+    'xiaohongshu': 'www.xiaohongshu.com', 'kuaishou': 'www.kuaishou.com', 'channels': 'channels.weixin.qq.com',
+}
+
+
+@app.post('/api/health/network/{platform}')
+def check_platform_network(platform: str):
+    host = _CHECK_HOSTS.get(platform)
+    if not host:
+        return JSONResponse({'success': False, 'error': '请选择支持的平台。'}, status_code=400)
+    if not _network_check_lock.acquire(blocking=False):
+        return JSONResponse({'success': False, 'error': '正在检查网络，请稍后再试。'}, status_code=429)
+    try:
+        # A prepared request avoids .netrc and task cookies while retaining proxy and CA settings.
+        with requests.Session() as session:
+            url = f'https://{host}/'
+            req = requests.Request('GET', url).prepare()
+            settings = session.merge_environment_settings(url, {}, True, True, None)
+            with session.send(req, allow_redirects=False, timeout=(4, 5), **settings) as response:
+                status = response.status_code
+        detail = f'运行服务的设备已连接 {host}（HTTP {status}）。'
+        detail += '平台未接受本次请求。' if status >= 400 else '仅检查首页连接，不代表作品可下载或已登录。'
+        return {'success': True, 'detail': detail}
+    except requests.RequestException as exc:
+        info = classify_probe_exception(exc)
+        return {'success': False, 'error': info['title'] + '。' + ' '.join(info['steps'])}
+    finally:
+        _network_check_lock.release()
 
 
 @app.get('/api/platform-status')
@@ -1624,8 +1661,58 @@ def subtitle_simplify(payload: SubtitleExportRequest):
     return JSONResponse({'success': True, 'cues': rows})
 
 
+_asset_lock = Lock()
+
+
+@app.post('/api/media/tasks/{task_id}/cover/retry')
+def retry_media_cover(task_id: str):
+    from deployment_security import enforce_server_output_root
+    from fetchers.cover_retry import save_cover
+
+    if not _asset_lock.acquire(blocking=False):
+        return JSONResponse({'success': False, 'error': '正在处理附件，请稍后重试。'}, status_code=409)
+    try:
+        task = task_store.get(task_id)
+        result = (task.result or {}) if task else {}
+        if (not task or task.kind != TaskKind.MEDIA or task.status != TaskStatus.COMPLETED
+                or not result.get('downloadCompleted') or not result.get('coverFailed')
+                or (result.get('assets') or {}).get('cover')
+                or (result.get('subtitleJob') or {}).get('status') in ('pending', 'running')):
+            return JSONResponse({'success': False, 'error': '任务不存在、附件处理中或无需补存封面。'}, status_code=409)
+        output = Path(result.get('outputPath') or '').expanduser()
+        if not output.is_file() or output.is_symlink():
+            return JSONResponse({'success': False, 'error': '原文件已移动或清理。'}, status_code=404)
+        folder = enforce_server_output_root(output.resolve().parent)
+        url = result.get('coverUrl') or ''
+        cover = save_cover(url, folder, media_cover_headers(url))
+        try:
+            updated = task_store.patch_result(task_id, {
+                'assets': {**(result.get('assets') or {}), 'cover': str(cover)}, 'coverFailed': False})
+            if not updated:
+                raise RuntimeError('任务已删除')
+        except Exception:
+            cover.unlink(missing_ok=True)
+            raise
+        return {'success': True}
+    except (ValueError, OSError, RuntimeError, requests.RequestException) as exc:
+        info = classify_error(str(exc))
+        message = info['message'] if info['code'] != 'unknown_error' else '未能补存封面，请检查网络和输出目录，或重新识别作品。'
+        return JSONResponse({'success': False, 'error': message}, status_code=400)
+    finally:
+        _asset_lock.release()
+
+
 @app.post('/api/media/tasks/{task_id}/subtitles/regenerate')
 def regenerate_media_subtitles(task_id: str, payload: SubtitleRegenerateRequest):
+    if not _asset_lock.acquire(blocking=False):
+        return JSONResponse({'success': False, 'error': '正在处理附件，请稍后重试。'}, status_code=409)
+    try:
+        return _submit_subtitle_retry(task_id, payload)
+    finally:
+        _asset_lock.release()
+
+
+def _submit_subtitle_retry(task_id: str, payload: SubtitleRegenerateRequest):
     task = task_store.get(task_id)
     if task is None or task.kind != TaskKind.MEDIA or task.status != TaskStatus.COMPLETED:
         return JSONResponse({'success': False, 'error': '已完成的视频任务不存在'}, status_code=404)
@@ -1870,7 +1957,8 @@ async def convert_run(
         valid, detected = validate_declared_format(input_path, source)
         if not valid:
             return JSONResponse(
-                {'success': False, 'error': f'文件内容与输入格式不一致：声明为 {source.upper()}，内容识别为 {(detected or "未知").upper()}', 'logs': []},
+                {'success': False, 'errorInfo': classify_error('文件内容与输入格式不一致'),
+                 'error': f'文件内容与输入格式不一致：声明为 {source.upper()}，内容识别为 {(detected or "未知").upper()}', 'logs': []},
                 status_code=400,
             )
         task = task_store.create(
@@ -1913,6 +2001,8 @@ async def convert_run(
         body['artifact'] = artifact_summary(manifest)
     if comparison is not None:
         body['comparison'] = comparison
+    if not result.success:
+        body['errorInfo'] = contextual(guidance(classify_error(result.error), 'convert', task.id), source=source, target=target)
     body['capability'] = capability.to_dict()
     task_store.update(
         task.id,
@@ -2176,6 +2266,8 @@ async def convert_batch_run(
 
     for task, row, item in zip(tasks, rows, batch_inputs):
         row['taskId'] = task.id
+        if not row.get('success'):
+            row['errorInfo'] = contextual(classify_error(row.get('error')), source=item.source, target=target)
         if task.id in comparisons:
             row['comparison'] = comparisons[task.id]
         status = TaskStatus.COMPLETED if row.get('success') else TaskStatus.FAILED
@@ -2189,12 +2281,14 @@ async def convert_batch_run(
             progress=100 if row.get('success') else None,
         )
 
+    batch_tasks = [stored.to_dict() for task in tasks if (stored := task_store.get(task.id))]
     return JSONResponse(
         {
             **result,
+            'batches': summarize_batches(batch_tasks),
             'batchId': batch_id,
             'capability': validation.capability.to_dict() if validation.capability else None,
-            'tasks': [task_store.get(task.id).to_dict() for task in tasks if task_store.get(task.id)],
+            'tasks': batch_tasks,
         }
     )
 
@@ -2361,6 +2455,7 @@ def list_tasks(kind: str | None = None):
         except ValueError:
             return JSONResponse({'success': False, 'error': '未知任务类型', 'tasks': []}, status_code=400)
     body: dict[str, object] = {'success': True, 'tasks': [task.to_dict() for task in task_store.list(kind_filter)]}
+    body['batches'] = summarize_batches(body['tasks'])
     if kind_filter in {None, TaskKind.MEDIA}:
         body['mediaQueue'] = {'paused': media_queue.is_paused()}
     return JSONResponse(body)
@@ -2586,6 +2681,7 @@ def probe(payload: ProbeRequest):
         )
     except Exception as exc:
         error_info = classify_probe_exception(exc)
+        error_info['platform'] = error_info.get('platform') or platform_for_link(payload.link)
         trace_id = uuid4().hex
         logging.getLogger(__name__).warning(
             'media_probe_failure trace_id=%s code=%s stage=%s causes=%s',
@@ -2596,9 +2692,9 @@ def probe(payload: ProbeRequest):
                 'success': False,
                 'error': error_info['message'],
                 'errorCode': error_info['code'],
-                'errorInfo': error_info,
+                'errorInfo': contextual(guidance(error_info, 'media', trace_id), platform=error_info['platform']),
                 'traceId': trace_id,
-                'platform': None,
+                'platform': error_info.get('platform'),
                 'videoStreams': [],
                 'audioStreams': [],
             }
@@ -3089,8 +3185,11 @@ def fetch_batch(payload: BatchFetchRequest):
         return JSONResponse({'success': False, 'error': str(exc)}, status_code=400)
     if not items:
         return JSONResponse({'success': False, 'error': '请至少输入一个有效链接', 'tasks': []}, status_code=400)
+    batch_id = uuid4().hex
+    for index, item in enumerate(items):
+        item.update(batchId=batch_id, batchIndex=index, batchSize=len(items))
     tasks = media_queue.submit(items)
-    return JSONResponse({'success': True, 'tasks': tasks})
+    return JSONResponse({'success': True, 'tasks': tasks, 'batchId': batch_id, 'batches': summarize_batches(tasks)})
 
 
 @app.post('/api/web-archive/extract')

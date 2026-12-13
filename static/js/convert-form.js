@@ -197,6 +197,8 @@
   }
 
   function errorMessageFrom(data, response, fallback) {
+    if (response.status === 413) return '上传超过限制。请缩小文件或分批上传；单个文件仍失败时，请管理员检查网关和服务的大小限制。';
+    if (response.status === 504) return '网关等待超时，请检查服务状态后再识别。';
     if (data?.error) return data.error;
     if (data?.detail) return typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
     return `${fallback}（HTTP ${response.status}）`;
@@ -483,7 +485,8 @@
           fetch(endpoint, { method: 'POST', body: openForm }).catch(() => {});
         }
       } else {
-        setError(data.error || '转换失败', data.vendorRecommendations);
+        const guidance = data.task?.guidance || data.errorInfo;
+        setError([...new Set([data.error || '转换失败', guidance?.message, ...(guidance?.steps || [])].filter(Boolean))].join(' '), data.vendorRecommendations);
         if (data.task?.id) window.StreamDockConvertResult?.showTaskJump?.(data.task.id);
       }
       window.StreamDockTaskCenter?.refreshNow?.();

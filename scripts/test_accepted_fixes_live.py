@@ -53,11 +53,38 @@ def main():
                     except requests.RequestException:pass
                     if process.poll() is not None:raise RuntimeError((work/'service.log').read_text()[-3000:])
                     time.sleep(.2)
+                fake = work / '伪装.png'
+                fake.write_text('不是图片，只有文字。', encoding='utf-8')
+                with fake.open('rb') as f:
+                    failure = requests.post(base+'/api/convert/run', files={'file':(fake.name,f)},
+                        data={'outputType':'jpg','outputPath':str(outputs)},timeout=15)
+                assert failure.status_code == 400, failure.text[:300]
+                info = failure.json()['errorInfo']
+                assert info['code'] == 'format_mismatch' and '重新导出' in info['message']
+                health = requests.get(base+'/api/health/ready',params={'outputPath':str(outputs)},timeout=40)
+                checks = {row['key']: row for row in health.json()['checks']}
+                assert checks['output']['status'] == 'ok' and 'yt_dlp' in checks
+                print('REAL_DIAGNOSTICS',info['code'],checks['yt_dlp']['status'])
                 # 120-row workbook: empty formatted first sheet, repeated/blank headers.
                 w=Workbook();w.active['Z100'].number_format='0.00';sheet=w.create_sheet('中文数据')
                 expected=[['姓名','','姓名']]+[[f'中文😀{i}',f'多行\n{i}',f'另一列{i}'] for i in range(120)]
                 for row in expected:sheet.append(row)
                 x=work/'report[Q1].xlsx';w.save(x)
+                good = work/'valid.xlsx'
+                valid_book = Workbook()
+                valid_book.active.append(['姓名','内容'])
+                valid_book.active.append(['张三','完整😀'])
+                valid_book.save(good)
+                with good.open('rb') as first, x.open('rb') as second:
+                    batch = requests.post(base+'/api/convert/batch-run',
+                        files=[('files',(good.name, first)), ('files',(x.name, second))],
+                        data={'inputType':'xlsx','outputType':'json','outputPath':str(outputs)},timeout=90).json()
+                stats = batch['batches'][batch['batchId']]
+                assert stats['counts'] == {'completed':1, 'failed':1}, stats
+                assert stats['errors'] == {'sheet_headers':1}, stats
+                assert json.loads(Path(batch['results'][0]['outputPath']).read_text()) == [{'姓名':'张三','内容':'完整😀'}]
+                assert batch['results'][1]['errorInfo']['engine'] == 'python/openpyxl'
+                print('REAL_MIXED_BATCH', stats)
                 for target,delimiter in [('csv',','),('tsv','\t')]:
                     out,_=convert(x,target)
                     with out.open(encoding='utf-8',newline='') as f:assert list(csv.reader(f,delimiter=delimiter))==expected

@@ -9,7 +9,7 @@
       <div class="convert-result-row ${row.success ? 'success' : 'error'}">
         <strong>${escapeHtml(row.filename)}</strong>
         <span>${escapeHtml((row.source || '').toUpperCase())} → ${escapeHtml((row.target || '').toUpperCase())}</span>
-        ${row.outputPath ? `<code>${escapeHtml(row.outputPath)}</code>${row.validation?.valid ? `<span>校验通过${row.validation.sizeLabel ? ` · ${escapeHtml(row.validation.sizeLabel)}` : ''}</span>` : ''}${row.taskId ? `<a class="convert-download-link" href="/api/convert/tasks/${encodeURIComponent(row.taskId)}/download">下载结果</a>` : ''}` : `<span>${escapeHtml(row.error || '转换失败')}</span>`}
+        ${row.outputPath ? `<code>${escapeHtml(row.outputPath)}</code>${row.validation?.valid ? `<span>校验通过${row.validation.sizeLabel ? ` · ${escapeHtml(row.validation.sizeLabel)}` : ''}</span>` : ''}${row.taskId ? `<a class="convert-download-link" href="/api/convert/tasks/${encodeURIComponent(row.taskId)}/download">下载结果</a>` : ''}` : `<span>${escapeHtml([row.error || '转换失败', ...(row.errorInfo?.steps || [])].join(' '))}</span>`}
       </div>
     `).join('');
   }

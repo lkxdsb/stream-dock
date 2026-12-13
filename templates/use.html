@@ -276,6 +276,15 @@
             </section>
             <section class="system-health-card" aria-label="本地环境状态">
               <div class="system-health-head"><div><strong>本地环境状态</strong><span>检查输出目录、FFmpeg 与常用转换依赖。</span></div><button type="button" data-health-refresh>重新检查</button></div>
+              <label for="healthPlatform">检查服务到平台的连接</label>
+              <select id="healthPlatform" class="select native-select">
+                <option value="youtube">YouTube</option><option value="bilibili">B 站</option>
+                <option value="douyin">抖音</option><option value="kuaishou">快手</option>
+                <option value="xiaohongshu">小红书</option><option value="weibo">微博</option>
+                <option value="channels">视频号</option><option value="twitter_x">X</option><option value="tiktok">TikTok</option>
+              </select>
+              <button type="button" id="checkNetwork">检查连接</button>
+              <p role="status" id="networkResult">尚未检查。只访问所选平台首页，不发送账号信息。</p>
               <div class="system-health-list" data-health-list></div>
             </section>
           </section>
@@ -291,9 +300,9 @@
 {% block page_scripts %}
 <script src="{{ url_for('static', path='/js/use-logs.js') }}"></script>
 <script src="{{ url_for('static', path='/js/use-result.js') }}?v=20261010-acceptance-fixes"></script>
-<script src="{{ url_for('static', path='/js/use-quality.js') }}?v=20261009-quality4"></script>
+<script src="{{ url_for('static', path='/js/use-quality.js') }}?v=20261213-guidance"></script>
 <script src="{{ url_for('static', path='/js/use-tabs.js') }}?v=20260922-parser"></script>
-<script src="{{ url_for('static', path='/js/task-center.js') }}?v=20261010-acceptance-fixes"></script>
-<script src="{{ url_for('static', path='/js/health.js') }}?v=20260922-parser"></script>
-<script src="{{ url_for('static', path='/js/use-form.js') }}?v=20261009-quality4"></script>
+<script src="{{ url_for('static', path='/js/task-center.js') }}?v=20261213-matrix"></script>
+<script src="{{ url_for('static', path='/js/health.js') }}?v=20261213-guidance"></script>
+<script src="{{ url_for('static', path='/js/use-form.js') }}?v=20261213-guidance"></script>
 {% endblock %}

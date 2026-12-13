@@ -118,6 +118,8 @@ def main() -> int:
     log(f"capture strategy: {result['capture_strategy']}")
     log(f"captured media kind: {result['media_kind']}")
     log(f"final page: {result['final_url']}")
+    if any(w.get('assetKind') == 'cover' for w in result.get('warnings') or []):
+        log('cover failed: true')
     if result.get('cover_url'):
         log(f"cover url: {result['cover_url']}")
     log(f"subtitle count: {result.get('subtitle_count', 0)}")

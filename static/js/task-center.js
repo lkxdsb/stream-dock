@@ -22,6 +22,17 @@
   let lastPresentedMediaTaskKey = '';
   let currentDetailTaskId = '';
   let latestMediaTasks = [];
+  const batchStats = { media: {}, convert: {} };
+
+  function batchSummary(kind, id) {
+    const stats = batchStats[kind][id];
+    if (!stats) return '';
+    const labels = { completed: '成功', partial: '部分成功', needs_action: '需要处理',
+      failed: '失败', pending: '排队', running: '进行中', cancelled: '取消', skipped: '跳过' };
+    const counts = Object.entries(stats.counts).map(([key, count]) => (labels[key] || key) + ' ' + count);
+    if (stats.expected > stats.total) counts.push('记录已清理 ' + (stats.expected - stats.total));
+    return counts.join(' · ');
+  }
   let latestConvertTasks = [];
   let mediaQueuePaused = false;
   let refreshPromise = null;
@@ -91,6 +102,12 @@
   }
 
   function stageLabel(task) {
+    if (task.outcome === 'partial') {
+      const missing = [task.result?.coverFailed && '封面',
+        ['failed', 'unavailable', 'interrupted'].includes(subtitleJob(task).status) && '字幕'].filter(Boolean);
+      return '部分成功 · 主文件已保存，' + missing.join('、') + '未保存';
+    }
+    if (task.outcome === 'needs_action') return '需要处理';
     if (task.status === 'pending' && mediaQueuePaused) return '队列已暂停';
     if (task.status === 'completed' && subtitleJobActive(task)) return '视频已下载';
     if (task.status !== 'running') return statusLabel(task.status);
@@ -231,6 +248,7 @@
         : '还没有完成记录。';
     }
     render(completedTasks, completedEmpty, visible);
+    showMediaBatches(completedTasks, visible);
     if (mediaFinishedSummary) {
       if (!finished.length) {
         mediaFinishedSummary.textContent = '';
@@ -255,16 +273,16 @@
     const batches = new Map();
     filtered.forEach((task) => {
       const batchId = String(task.payload?.batchId || '');
-      if (!batchId) return;
+      if (!batchId || task.payload?.retryOf) return;
       if (!batches.has(batchId)) batches.set(batchId, []);
       batches.get(batchId).push(task);
     });
     Array.from(batches.entries()).reverse().forEach(([batchId, members]) => {
-      const successful = members.filter((task) => task.status === 'completed' && task.result?.artifact);
+      const successful = latestConvertTasks.filter((task) => task.payload?.batchId === batchId && !task.payload?.retryOf && task.status === 'completed' && task.result?.artifact);
       const summary = document.createElement('article');
       summary.className = 'task-card task-batch-summary';
       const params = successful.map((task) => `taskId=${encodeURIComponent(task.id)}`).join('&');
-      summary.innerHTML = `<div class="task-body"><div class="task-title">批次 ${escapeHtml(batchId.slice(0, 8))}</div><div class="task-meta">${members.length} 个成员 · ${successful.length} 个可下载 · ${members.length - successful.length} 个未完成</div></div><div class="task-actions">${successful.length ? `<a class="task-detail-action primary" href="/api/convert/tasks/download?${params}">重新打包本批次</a>` : '<span>暂无可打包结果</span>'}</div>`;
+      summary.innerHTML = `<div class="task-body"><div class="task-title">批次 ${escapeHtml(batchId.slice(0, 8))}</div><div class="task-meta">${escapeHtml(batchSummary('convert', batchId))} · ${successful.length} 个可下载</div></div><div class="task-actions">${successful.length ? `<a class="task-detail-action primary" href="/api/convert/tasks/download?${params}">重新打包本批次</a>` : '<span>暂无可打包结果</span>'}</div>`;
       convertList.prepend(summary);
     });
   }
@@ -277,9 +295,9 @@
   }
 
   function errorPresentation(rawError, structured) {
-    if (structured && structured.title && structured.message) {
+    if (structured && structured.message) {
       return {
-        title: structured.title,
+        title: structured.title || '任务未完成',
         hint: structured.message,
         action: structured.action || 'logs',
         actionLabel: structured.actionLabel || '查看运行记录',
@@ -331,7 +349,7 @@
       return;
     }
     if (action === 'retry') {
-      if (task.kind === 'media') {
+      if (task.kind === 'media' || task.kind === 'convert') {
         retryTask(task).catch((error) => window.StreamDockUI?.showToast?.(error.message || '重新执行失败'));
         return;
       }
@@ -339,6 +357,16 @@
       const route = task.kind === 'pdf' ? '/pdf#workbench' : '/convert#workbench';
       const focus = task.kind === 'pdf' ? '#pdfPickButton' : '#convertPickButton';
       window.StreamDockUI?.schedulePageAction?.(route, { focus });
+      return;
+    }
+    if (action === 'auth') {
+      closeDetail();
+      window.StreamDockUI?.schedulePageAction?.('/use#settings', { scroll: '#mediaAuthPlatform' });
+      return;
+    }
+    if (action === 'reselect' && task.kind === 'media') {
+      closeDetail();
+      window.StreamDockUI?.schedulePageAction?.('/use#parse', { focus: '#link' });
       return;
     }
     if (action === 'openAdvanced') {
@@ -531,7 +559,7 @@
     const mediaKind = result.mediaKind || result.validation?.kind || '';
     const stage = stageLabel(task);
     const latestLog = compactActivity(task) || stage;
-    const errorInfo = errorPresentation(task.error, task.errorInfo);
+    const errorInfo = errorPresentation(task.error, task.guidance || task.errorInfo);
 
     detailTitle.textContent = taskDisplayTitle(task);
     detailContent.innerHTML = `
@@ -540,7 +568,12 @@
         <div><strong>${escapeHtml(stage)}</strong><span>${escapeHtml(latestLog)}${elapsedLabel(task) ? ` · 已耗时 ${escapeHtml(elapsedLabel(task))}` : ''}</span></div>
       </div>
       ${taskProgressSection(task)}
-      ${task.error ? `<section class="task-detail-section"><div class="task-detail-error"><strong>${escapeHtml(errorInfo.title)}</strong>${escapeHtml(errorInfo.hint)}<br>${escapeHtml(task.error)}<button class="task-error-action" type="button" data-failure-action="${escapeHtml(errorInfo.action || 'logs')}">${escapeHtml(errorInfo.actionLabel || '查看运行记录')}</button></div></section>` : ''}
+      ${task.outcome === 'partial' && ['failed', 'unavailable', 'interrupted'].includes(subtitleJob(task).status)
+        ? '<p>主文件无需重新下载。请检查字幕引擎，或在下方更换识别策略后仅重试字幕。</p>' : ''}
+      ${task.error ? `<section class="task-detail-section"><div class="task-detail-error"><strong>${escapeHtml(errorInfo.title)}</strong>${escapeHtml(errorInfo.hint)}<p>${escapeHtml(task.guidance?.impact || '')}</p>
+        ${task.guidance?.possibleCauses?.length ? '<p>可能原因：' + escapeHtml(task.guidance.possibleCauses.join('；')) + '</p>' : ''}
+        <ol>${(task.guidance?.steps || []).filter(step => step !== errorInfo.hint).map(step => '<li>' + escapeHtml(step) + '</li>').join('')}</ol>
+        ${task.guidance?.diagnostic ? '<details><summary>技术详情</summary>' + escapeHtml(task.guidance.diagnostic) + '</details>' : ''}<button class="task-error-action" type="button" data-failure-action="${escapeHtml(errorInfo.action || 'logs')}">${escapeHtml(errorInfo.actionLabel || '查看运行记录')}</button></div></section>` : ''}
       <section class="task-detail-section">
         <h3>基本信息</h3>
         <div class="task-detail-grid">
@@ -580,14 +613,15 @@
     `;
 
     detailFooter.innerHTML = `
+      ${task.outcome === 'partial' && result.coverFailed && !subtitleJobActive(task) ? '<button class="task-detail-action" data-cover-retry>仅补存封面</button>' : ''}
       ${outputPath ? '<button class="task-detail-action primary" type="button" data-open-file>打开文件</button><button class="task-detail-action" type="button" data-open-directory>打开目录</button><button class="task-detail-action" type="button" data-copy-output>复制路径</button>' : ''}
       ${task.kind === 'convert' && task.status === 'completed' && outputPath ? `<a class="task-detail-action primary" href="/api/convert/tasks/${encodeURIComponent(task.id)}/download">下载结果</a><button class="task-detail-action danger" type="button" data-cleanup-convert-result>清理结果</button>` : ''}
-      ${task.error ? '<button class="task-detail-action" type="button" data-copy-error>复制错误</button>' : ''}
+      ${task.error ? '<button class="task-detail-action" type="button" data-copy-error>复制诊断</button>' : ''}
       ${task.kind === 'media' && ['failed', 'cancelled', 'skipped'].includes(task.status) ? '<button class="task-detail-action primary" type="button" data-retry-task>重新识别并执行</button>' : ''}
       ${task.kind === 'convert' && task.status === 'failed' ? '<button class="task-detail-action primary" type="button" data-retry-convert>重新执行</button><button class="task-detail-action" type="button" data-reselect-file>重新选择文件</button>' : ''}
       ${task.kind === 'media' && ['pending', 'running'].includes(task.status) ? '<button class="task-detail-action" type="button" data-cancel-detail>取消任务</button>' : ''}
       ${task.kind === 'media' && task.status === 'completed' && outputPath && mediaKind === 'video' ? '<button class="task-detail-action" type="button" data-deep-quality>深度视频质量检测</button>' : ''}
-      ${task.kind === 'media' && task.status === 'completed' && outputPath && mediaKind === 'video' && !subtitleJobActive(task) ? '<select class="task-detail-action" data-subtitle-strategy aria-label="字幕生成策略"><option value="native-asr-ocr">ASR 优先，OCR 兜底</option><option value="native-asr">仅语音识别</option><option value="ocr">仅画面 OCR</option></select><select class="task-detail-action" data-subtitle-language aria-label="语音语言"><option value="zh">中文</option><option value="en">英文</option><option value="">自动识别</option></select><button class="task-detail-action" type="button" data-regenerate-subtitle>生成 / 重新生成字幕</button>' : ''}
+      ${task.kind === 'media' && task.status === 'completed' && outputPath && mediaKind === 'video' && !subtitleJobActive(task) ? '<select class="task-detail-action" data-subtitle-strategy aria-label="字幕生成策略"><option value="native-asr-ocr">ASR 优先，OCR 兜底</option><option value="native-asr">仅语音识别</option><option value="ocr">仅画面 OCR</option></select><select class="task-detail-action" data-subtitle-language aria-label="语音语言"><option value="zh">中文</option><option value="en">英文</option><option value="">自动识别</option></select><button class="task-detail-action" type="button" data-regenerate-subtitle>仅生成或重试字幕</button>' : ''}
       ${editableSubtitleFiles.length ? `<select class="task-detail-action" data-subtitle-track aria-label="选择要编辑的字幕轨">${editableSubtitleFiles.map((path, index) => `<option value="${escapeHtml(path)}">${index + 1}. ${escapeHtml(fileLabel(path))}</option>`).join('')}</select><button class="task-detail-action primary" type="button" data-edit-subtitle>编辑所选字幕</button>` : ''}
       ${subtitleFiles.length && !editableSubtitleFiles.length ? '<span class="task-detail-note">ASS/SSA 暂不直接编辑，请先转换为 SRT 以避免样式静默丢失。</span>' : ''}
       ${['completed', 'failed', 'skipped', 'cancelled'].includes(task.status) && !subtitleJobActive(task) ? '<button class="task-detail-action danger" type="button" data-delete-detail>删除记录</button>' : ''}
@@ -617,13 +651,21 @@
       await refresh();
     });
     bindAction(detailFooter.querySelector('[data-copy-error]'), async () => {
-      await navigator.clipboard?.writeText(task.error || '');
+      await navigator.clipboard?.writeText(task.guidance?.diagnostic || '未取得诊断编号');
       window.StreamDockUI?.showToast?.('错误信息已复制');
     });
     bindAction(detailFooter.querySelector('[data-edit-subtitle]'), () => {
       const selectedPath = detailFooter.querySelector('[data-subtitle-track]')?.value || editableSubtitleFiles[0];
       const query = new URLSearchParams({ taskId: task.id, path: selectedPath, media: outputPath });
       window.location.href = `/subtitles?${query.toString()}`;
+    });
+    bindAction(detailFooter.querySelector('[data-cover-retry]'), async () => {
+      const response = await fetch(`/api/media/tasks/${encodeURIComponent(task.id)}/cover/retry`, { method: 'POST' });
+      const body = await response.json();
+      if (!body.success) throw new Error(body.error || '未能补存封面');
+      closeDetail();
+      await refresh();
+      window.StreamDockUI?.showToast?.('封面已保存，主文件未修改');
     });
     bindAction(detailFooter.querySelector('[data-regenerate-subtitle]'), async () => {
       const strategy = detailFooter.querySelector('[data-subtitle-strategy]')?.value || 'native-asr-ocr';
@@ -706,6 +748,19 @@
     window.StreamDockUI?.showToast?.('任务记录已删除');
   }
 
+  function showMediaBatches(container, rows) {
+    if (!container) return;
+    const ids = new Set(rows.filter(row => !row.payload?.retryOf).map(row => row.payload?.batchId).filter(Boolean));
+    Array.from(ids).reverse().forEach(id => {
+      const text = batchSummary('media', id);
+      if (!text) return;
+      const header = document.createElement('div');
+      header.className = 'task-card task-batch-summary';
+      header.textContent = '批次 ' + id.slice(0, 8) + ' · ' + text;
+      container.prepend(header);
+    });
+  }
+
   function render(container, emptyEl, tasks) {
     if (!container || !emptyEl) return;
     container.innerHTML = '';
@@ -714,7 +769,7 @@
       const result = task.result || {};
       const coverUrl = result.coverUrl || '';
       const stage = stageLabel(task);
-      const errorInfo = errorPresentation(task.error, task.errorInfo);
+      const errorInfo = errorPresentation(task.error, task.guidance || task.errorInfo);
       const card = document.createElement('article');
       card.className = `task-card task-card-${task.status || 'pending'}`;
       card.tabIndex = 0;
@@ -779,6 +834,7 @@
     const response = await fetch(`/api/tasks${kind ? `?kind=${encodeURIComponent(kind)}` : ''}`);
     const data = await response.json();
     if (!response.ok || !data.success) return [];
+    batchStats[kind] = data.batches || {};
     if (kind === 'media' && data.mediaQueue) {
       mediaQueuePaused = Boolean(data.mediaQueue.paused);
       if (pauseMediaTasks) pauseMediaTasks.disabled = mediaQueuePaused;
@@ -798,6 +854,7 @@
       if (downloadingTasks || completedTasks) {
         latestMediaTasks = await fetchTasks('media');
         render(downloadingTasks, downloadingEmpty, latestMediaTasks.filter((task) => ['pending', 'running'].includes(task.status)));
+        showMediaBatches(downloadingTasks, latestMediaTasks.filter(task => ['pending', 'running'].includes(task.status)));
         const finished = latestMediaTasks.filter((task) => ['completed', 'failed', 'skipped', 'cancelled'].includes(task.status));
         renderMediaFinished();
         detailTask = latestMediaTasks.find((task) => task.id === currentDetailTaskId) || detailTask;

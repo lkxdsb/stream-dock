@@ -99,7 +99,10 @@ def _render_diagnostics(item, command):
                         break
                 notice(log)
     if item.get('error'):
+        from error_guidance import STEPS
         notice(item['error']['message'])
+        for step in STEPS.get(item['error'].get('code'), []):
+            notice('建议：' + step)
 
 
 def _render_result(item, command):

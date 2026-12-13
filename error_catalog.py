@@ -4,6 +4,8 @@ from typing import Any
 import re
 import requests
 
+from error_guidance import guidance, specific_failure
+
 
 # Typed failures carry the current outcome. Historical text must not pick its UI
 # category, title or action (for example TLS -> recovery HTTP 503).
@@ -38,6 +40,8 @@ def _last_error_line(raw: str, fallback: str) -> str:
     last = re.sub(r'(?:https?|socks(?:4a?|5h?)?)://[^\s]+', '[url]', last, flags=re.I)
     last = re.sub(r'''(?i)\b(?:cookie|authorization|proxy-authorization)["']?\s*[:=]\s*[^\r\n]+''', '[credential]', last)
     last = re.sub(r'(?i)(?:SESSDATA|bili_jct|sessionid|cookie)=([^\s;]+)', '[credential]', last)
+    last = re.sub(r'(?i)(?:access_token|token|api_key|password|secret|signature)\s*[:=]\s*\S+|bearer\s+\S+', '[credential]', last)
+    last = re.sub(r'/(?:Users|home)/[^/\s]+/[^\n]*', '[path]', last)
     return f'{last[:317]}...' if len(last) > 320 else last
 
 
@@ -50,6 +54,10 @@ def _probe_contract(code: str, message: str) -> dict[str, Any]:
 
 
 def classify_error(raw_error: str | None, *, fallback: str = '操作失败') -> dict[str, Any]:
+    return guidance(specific_failure(raw_error or '') or _classify_error(raw_error, fallback=fallback))
+
+
+def _classify_error(raw_error: str | None, *, fallback: str = '操作失败') -> dict[str, Any]:
     """Map unstable provider/runtime errors to a stable public contract."""
     raw = str(raw_error or '').strip()
     lowered = raw.lower()
@@ -141,6 +149,10 @@ def classify_error(raw_error: str | None, *, fallback: str = '操作失败') -> 
 
 
 def classify_probe_exception(exc: Exception) -> dict[str, Any]:
+    return guidance(_classify_probe_exception(exc))
+
+
+def _classify_probe_exception(exc: Exception) -> dict[str, Any]:
     """Classify typed parser failures before legacy message heuristics."""
     from fetchers.errors import MediaProbeError
     if isinstance(exc, MediaProbeError):
@@ -200,7 +212,7 @@ def classify_probe_exception(exc: Exception) -> dict[str, Any]:
     elif isinstance(exc, requests.Timeout):
         info = _probe_contract('network_timeout', '网络请求超时，请稍后重试。')
         info.update(code='network_timeout', stage='network', retryable=True)
-    elif isinstance(exc, requests.ConnectionError):
+    elif isinstance(exc, requests.ConnectionError) and info["code"] != "dns_failed":
         info = _probe_contract('network_unavailable', '网络连接失败，请检查网络后重试。')
         info.update(code='network_unavailable', stage='network', retryable=True)
     elif isinstance(exc, ValueError):

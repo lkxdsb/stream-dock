@@ -28,7 +28,7 @@ class CookieFixtureAdapter(BasePlatformAdapter):
                                 source_url=value, final_url=value, cover_url=None, author=None)
 
 
-@pytest.mark.parametrize('platform', ['youtube', 'tiktok', 'twitter_x'])
+@pytest.mark.parametrize('platform', ['tiktok', 'twitter_x'])
 def test_cookie_file_unsupported_platform_explains_support_without_contents(tmp_path, monkeypatch, platform):
     monkeypatch.setattr('fetchers.pipeline.detect_platform_adapter', lambda value: CookieFixtureAdapter(platform))
 
@@ -46,7 +46,7 @@ def test_cookie_file_unsupported_platform_explains_support_without_contents(tmp_
     assert current_auth() is None
 
 
-@pytest.mark.parametrize('platform', ['bilibili', 'douyin', 'kuaishou', 'weibo', 'xiaohongshu', 'channels'])
+@pytest.mark.parametrize('platform', ['youtube', 'bilibili', 'douyin', 'kuaishou', 'weibo', 'xiaohongshu', 'channels'])
 def test_supported_cookie_headers_still_reach_scoped_probe(tmp_path, monkeypatch, platform):
     monkeypatch.setattr('fetchers.pipeline.detect_platform_adapter', lambda value: CookieFixtureAdapter(platform))
 

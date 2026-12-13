@@ -289,6 +289,9 @@ def scoped_request(method: str, url: str, **kwargs):
         if kwargs.get('cookies') is None:
             kwargs['cookies'] = cookie_jar(profile)
     if method.lower() == "get":
+        from fetchers.read_retry import retry_read, retry_used
+        if retry_used.get(None) is False:
+            return retry_read(youtube_get, url, **kwargs)
         return youtube_get(url, **kwargs)
     return getattr(requests, method.lower())(url, **kwargs)
 

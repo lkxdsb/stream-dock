@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Any
 
 from error_catalog import classify_error
+from error_guidance import guidance, contextual, platform_for_link
 
 SENSITIVE_PAYLOAD_KEYS = {'cookie', 'token', 'secret', 'password', 'credential'}
 
@@ -78,5 +79,26 @@ class TaskItem:
         }
         if self.error:
             structured = (self.result or {}).get('errorInfo')
-            payload['errorInfo'] = dict(structured) if isinstance(structured, dict) else classify_error(self.error)
+            info = structured if isinstance(structured, dict) else classify_error(self.error)
+            payload['errorInfo'] = dict(info)
+            platform = info.get('platform')
+            if not platform and self.kind == TaskKind.MEDIA:
+                platform = platform_for_link(self.payload.get('link'))
+            payload['guidance'] = contextual(
+                guidance(info, self.kind.value, self.id), platform=platform,
+                source=self.payload.get('source'), target=self.payload.get('target'))
+        payload['outcome'] = self.status.value
+        result = self.result or {}
+        job = result.get('subtitleJob') or {}
+        if (self.status == TaskStatus.COMPLETED and self.kind == TaskKind.MEDIA
+                and result.get('downloadCompleted') and result.get('outputPath')
+                and isinstance(job, dict) and job.get('status') in {'failed', 'interrupted', 'unavailable'}):
+            payload['outcome'] = 'partial'
+        if (self.status == TaskStatus.COMPLETED and self.kind == TaskKind.MEDIA
+                and result.get('downloadCompleted') and result.get('coverFailed')):
+            payload['outcome'] = 'partial'
+        if self.status == TaskStatus.FAILED and payload.get('errorInfo', {}).get('code') in {
+            'verification_required', 'authentication_required', 'archive_password'
+        }:
+            payload['outcome'] = 'needs_action'
         return payload

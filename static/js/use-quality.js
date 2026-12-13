@@ -152,7 +152,13 @@
           bilibiliCookie: currentCookieKey || null,
         }),
       });
-      data = await response.json();
+      try {
+        data = await response.json();
+      } catch (error) {
+        if (error?.name === 'AbortError') throw error;
+        throw new Error(response.status === 504 ? '网关等待超时，请稍后重新解析。' :
+          '解析服务未返回有效数据（HTTP ' + response.status + '），请检查服务或网关状态。');
+      }
     } catch (error) {
       if (error?.name === 'AbortError' && sequence !== probeSequence) return null;
       if (error?.name === 'AbortError') throw new Error('清晰度识别超时，请稍后重试');

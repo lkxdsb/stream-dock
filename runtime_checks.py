@@ -370,6 +370,15 @@ def environment_health(output_path: str | None = None) -> dict[str, Any]:
         'detail': f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}' + ('' if python_ok else ' · 需要 Python 3.11+'),
         'required': True,
     })
+    from fetchers.downloader import resolve_ytdlp_command
+    try:
+        version = subprocess.run([*resolve_ytdlp_command(), '--version'], capture_output=True,
+                                 text=True, timeout=4, check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        version = ''
+    checks.append({'key': 'yt_dlp', 'name': 'yt-dlp 媒体下载', 'required': False,
+                   'status': 'ok' if version else 'missing',
+                   'detail': version or '未能启动，请在服务使用的 Python 环境安装 yt-dlp 后重启。'})
     for name, command, required in (
         ('FFmpeg', 'ffmpeg', True),
         ('FFprobe', 'ffprobe', True),

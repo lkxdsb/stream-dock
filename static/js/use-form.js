@@ -623,10 +623,11 @@
       if (sequence !== workflowSequence) return;
       const message = friendlyRequestError(error);
       result?.setStatus('error', message);
-      result?.showResult({ error: message });
+      const steps = (error.errorInfo?.steps || []).filter(step => step !== message);
+      result?.showResult({ error: [message, ...steps].join(' ') });
       logs?.renderLogs([
-        '任务提交失败', message,
-        ...(error.errorInfo?.stage ? [`失败阶段：${error.errorInfo.stage}`] : []),
+        '任务提交失败', message, ...steps,
+        ...(error.errorInfo?.stage ? [`失败阶段：${error.errorInfo.stageLabel || error.errorInfo.stage}`] : []),
         ...(Array.isArray(error.errorInfo?.causes) ? error.errorInfo.causes : []),
         ...(error.traceId ? [`诊断编号：${error.traceId}`] : []),
       ]);

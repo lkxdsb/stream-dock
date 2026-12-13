@@ -229,6 +229,15 @@ def generate_metadata_subtitle_file(fetch_result: MediaFetchResult, output_path:
     output_path.write_text(cues_to_srt([OcrSubtitleCue(start=0.0, end=end, text=text)]), encoding='utf-8')
     return output_path if output_path.exists() and output_path.stat().st_size > 0 else None
 
+def _read_metadata(adapter, normalized_link):
+    from fetchers.read_retry import retry_used
+    token = retry_used.set(False)
+    try:
+        return adapter.fetch_media(normalized_link)
+    finally:
+        retry_used.reset(token)
+
+
 def probe_media(raw_link: str, adapter: BasePlatformAdapter | None = None) -> MediaFetchResult:
     from fetchers.link_normalization import normalize_share_url
     raw_link = normalize_share_url(raw_link)
@@ -238,7 +247,7 @@ def probe_media(raw_link: str, adapter: BasePlatformAdapter | None = None) -> Me
     if profile and profile.platform != selected_adapter.platform_name:
         raise ValueError('平台授权与解析链接不匹配')
     normalized_link = selected_adapter.normalize_link(raw_link)
-    return selected_adapter.fetch_media(normalized_link)
+    return _read_metadata(selected_adapter, normalized_link)
 
 
 def download_image_collection(
@@ -429,7 +438,7 @@ def run_pipeline(
         raise ValueError('平台授权与解析链接不匹配')
     normalized_link = selected_adapter.normalize_link(raw_link)
     progress(8, '正在识别平台资源')
-    fetch_result = selected_adapter.fetch_media(normalized_link)
+    fetch_result = _read_metadata(selected_adapter, normalized_link)
     progress(15, '资源识别完成')
     if dry_run:
         return {

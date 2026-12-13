@@ -15,7 +15,7 @@ sd = "streamdock.cli:main"
 streamdock = "streamdock.cli:main"
 
 [tool.setuptools]
-py-modules = ["runtime_checks", "error_catalog", "deployment_security"]
+py-modules = ["runtime_checks", "error_catalog", "error_guidance", "deployment_security"]
 include-package-data = true
 
 [tool.setuptools.packages.find]

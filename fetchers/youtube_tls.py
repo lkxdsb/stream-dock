@@ -23,6 +23,9 @@ def youtube_get(url, **kwargs):
     try:
         return requests.get(url, **kwargs)
     except requests.exceptions.SSLError as exc:
+        from fetchers.read_retry import retry_used
+        if retry_used.get():
+            raise
         parts = urlsplit(url)
         host = parts.hostname or ''
         domains = ('youtube.com', 'youtu.be', 'googlevideo.com', 'ytimg.com')
@@ -30,6 +33,8 @@ def youtube_get(url, **kwargs):
                 or 'UNEXPECTED_EOF_WHILE_READING' not in str(exc)
                 or 'CERTIFICATE_VERIFY_FAILED' in str(exc) or kwargs.get('verify') is False):
             raise
+    if retry_used.get(None) is False:
+        retry_used.set(True)
     with requests.Session() as session:
         session.mount('https://', _TicketAdapter())
         return session.get(url, **kwargs)

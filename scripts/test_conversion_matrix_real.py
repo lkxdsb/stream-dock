@@ -130,6 +130,9 @@ def build_all_fixtures(workdir: Path) -> dict[str, Path]:
         soffice = shutil.which('soffice', path=augmented_path())
         if soffice:
             office_dir = root / 'office-formats'; office_dir.mkdir()
+            for fmt in ('xls', 'ods'):
+                command([soffice, '--headless', '--convert-to', fmt, '--outdir', str(office_dir), str(fixtures['xlsx'])])
+                fixtures[fmt + '_single'] = office_dir / f'table.{fmt}'
             for fmt in ('doc', 'odt'):
                 command([soffice, '--headless', '--convert-to', fmt, '--outdir', str(office_dir), str(docx)])
                 fixtures[fmt] = office_dir / f'office.{fmt}'
@@ -289,6 +292,13 @@ def main() -> int:
                 if source_path is None or not source_path.exists():
                     raise AssertionError(f'missing real fixture for {source}')
                 route_output = outputs / f'{index:03d}-{source}-to-{target}'; route_output.mkdir()
+                if source in ('xls', 'ods') and target == 'csv':
+                    # The complex workbook must never silently lose a sheet.
+                    rejected = convert_file(source_path, source_path.name, source, target, route_output)
+                    if rejected.success or '多个非空工作表' not in str(rejected.error):
+                        raise AssertionError('multi-sheet rejection missing: ' + str(rejected.error))
+                    row['multiSheetRejected'] = True
+                    source_path = fixtures[source + '_single']
                 result = convert_file(source_path, source_path.name, source, target, route_output, image_quality=88)
                 if not result.success or not result.output_path:
                     raise AssertionError(result.error or 'conversion produced no output')

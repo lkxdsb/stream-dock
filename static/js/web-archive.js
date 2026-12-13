@@ -247,7 +247,7 @@
           extractBtn.disabled = false;
           cancelBtn.disabled = false;
           cancelBtn.hidden = true;
-          setStatus(task.status === 'cancelled' ? '任务已取消' : (task.error || '任务失败'));
+          setStatus(task.status === 'cancelled' ? '任务已取消' : [task.error || '任务失败', ...(task.guidance?.steps || [])].join(' '));
           showToast(task.status === 'cancelled' ? '任务已取消' : (task.error || '任务失败'));
         } else if (task.status === 'running') {
           setStatus(task.stage || '正在处理...');
